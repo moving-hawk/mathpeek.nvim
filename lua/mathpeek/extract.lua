@@ -72,6 +72,31 @@ local function node_contains_error(node)
   return false
 end
 
+-- True when `text` carries the matching closing delimiter for its opening
+-- LaTeX math delimiter. Error-recovering Treesitter nodes can swallow
+-- following document text (e.g. an unclosed `$$` swallowing `\end{document}`),
+-- so extraction must verify the closer before trusting the node range.
+local function has_closing_delimiter(text)
+  if type(text) ~= 'string' or text == '' then
+    return false
+  end
+  if text:sub(1, 2) == '$$' then
+    return #text >= 4 and text:sub(-2) == '$$'
+  elseif text:sub(1, 2) == '\\[' then
+    return #text >= 4 and text:sub(-2) == '\\]'
+  elseif text:sub(1, 2) == '\\(' then
+    return #text >= 4 and text:sub(-2) == '\\)'
+  elseif text:sub(1, 1) == '$' then
+    return #text >= 2 and text:sub(-1) == '$'
+  end
+  local env = text:match('^\\begin%{([%w%*]+)%}')
+  if env then
+    local close = '\\end{' .. env .. '}'
+    return #text >= #close and text:sub(-#close) == close
+  end
+  return false
+end
+
 local function extract_markdown_fence(bufnr, fence_node, row, col)
   local info_lang = nil
   local content_node = nil
@@ -200,18 +225,24 @@ local function extract_from_ts(bufnr, ft, row, col)
     return nil, false
   end
 
+  local spec = target_map[math_node:type()]
+  local sr, sc, er, ec = math_node:range()
+  local lines = vim.api.nvim_buf_get_lines(bufnr, sr, er + 1, false)
+  local raw_text = scanner.slice_lines(lines, 0, sc, er - sr, ec)
+
   if node_contains_error(math_node) then
+    if spec.lang == 'latex' and not has_closing_delimiter(raw_text) then
+      -- Unclosed math node: extract nothing and do NOT fall back to the
+      -- scanner, which would otherwise take the swallowed trailing text.
+      return nil, true
+    end
     return nil, false
   end
 
-  local spec = target_map[math_node:type()]
-  local sr, sc, er, ec = math_node:range()
   if cmp_pos(row, col, sr, sc) < 0 or cmp_pos(row, col, er, ec) >= 0 then
     return nil, false
   end
 
-  local lines = vim.api.nvim_buf_get_lines(bufnr, sr, er + 1, false)
-  local raw_text = scanner.slice_lines(lines, 0, sc, er - sr, ec)
   local raw_cursor = scanner.offset_in_lines(lines, 0, sc, row - sr, col)
 
   if spec.lang == 'typst' then
@@ -232,6 +263,9 @@ local function extract_from_ts(bufnr, ft, row, col)
   end
 
   -- LaTeX (from markdown_inline or latex parser)
+  if not has_closing_delimiter(raw_text) then
+    return nil, true
+  end
   local src, cursor, display = strip_latex_delimiters(raw_text, raw_cursor, spec.display)
   local _ = ft
   return {
@@ -242,6 +276,34 @@ local function extract_from_ts(bufnr, ft, row, col)
     display = display,
   },
     true
+end
+
+local function formula_raw_text(bufnr, formula)
+  local range = formula and formula.range
+  if type(range) ~= 'table' or #range < 4 then
+    return nil
+  end
+  local sr, sc, er, ec = range[1], range[2], range[3], range[4]
+  if sr < 0 or er < sr or er >= vim.api.nvim_buf_line_count(bufnr) then
+    return nil
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, sr, er + 1, false)
+  return scanner.slice_lines(lines, 0, sc, er - sr, ec)
+end
+
+-- The scanner tolerates half-typed math on purpose, but the extraction entry
+-- point must not surface unclosed delimiters (which would include trailing
+-- document text when Treesitter falls back).
+local function scanner_formula_is_closed(bufnr, formula)
+  local raw = formula_raw_text(bufnr, formula)
+  if not raw or raw == '' then
+    return false
+  end
+  -- Markdown fenced math blocks carry their fence inside the returned range.
+  if raw:match('^%s*```') or raw:match('^%s*~~~') then
+    return true
+  end
+  return has_closing_delimiter(raw)
 end
 
 --- Extract the math formula at the cursor in `bufnr` (or current buffer).
@@ -280,10 +342,14 @@ function M.at_cursor(opts)
     end
   end
 
-  return scanner.scan_buffer(bufnr, row, col, {
+  local scanned = scanner.scan_buffer(bufnr, row, col, {
     filetype = ft,
     window_lines = opts.window_lines,
   })
+  if scanned and scanned.lang == 'latex' and not scanner_formula_is_closed(bufnr, scanned) then
+    return nil
+  end
+  return scanned
 end
 
 return M

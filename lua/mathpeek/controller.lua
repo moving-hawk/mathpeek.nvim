@@ -582,6 +582,13 @@ function M.update(opts)
     return
   end
 
+  -- Empty formulas (`$$`, `$$\n$$`, `\[\]`, `\(\)`, `$ $`) would otherwise
+  -- render a lone cursor placeholder as a stray `|` float.
+  if vim.trim(formula.src or formula.expr or '') == '' then
+    M.hide()
+    return
+  end
+
   ctrl.active_buf = bufnr
   ctrl.active_win = win
   ctrl.last_range = formula.range

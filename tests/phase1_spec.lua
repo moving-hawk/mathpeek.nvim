@@ -69,6 +69,7 @@ local img = require('mathpeek.ui.img')
 local window = require('mathpeek.ui.window')
 local rpc = require('mathpeek.rpc')
 local controller = require('mathpeek.controller')
+local extract = require('mathpeek.extract')
 local mathpeek = require('mathpeek')
 
 -- ---------------------------------------------------------------------------
@@ -2231,6 +2232,28 @@ test('init.render_expr reports superseded when hide() interrupts the render', fu
 
   controller._reset({})
   window.close()
+end)
+
+test('extract ignores an unclosed $$ whose error node swallows \\end{document}', function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].filetype = 'latex'
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '$$', '\\end{document}' })
+  assert_nil(
+    extract.at_cursor({ bufnr = buf, row = 0, col = 2 }),
+    'unclosed $$ must not extract trailing \\end{document}'
+  )
+  vim.api.nvim_buf_delete(buf, { force = true })
+
+  -- The tex filetype has no attached latex parser here, so this exercises the
+  -- scanner fallback path as well.
+  local buf2 = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf2].filetype = 'tex'
+  vim.api.nvim_buf_set_lines(buf2, 0, -1, false, { '$$', '\\end{document}' })
+  assert_nil(
+    extract.at_cursor({ bufnr = buf2, row = 0, col = 2 }),
+    'scanner fallback must not extract trailing \\end{document}'
+  )
+  vim.api.nvim_buf_delete(buf2, { force = true })
 end)
 
 test('no unexpected global variables leaked by mathpeek modules', function()

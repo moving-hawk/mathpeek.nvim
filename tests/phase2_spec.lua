@@ -710,6 +710,26 @@ test(
   end
 )
 
+test('controller keeps Hidden and skips render for an empty formula', function()
+  local h = setup_controller_harness()
+  local buf = make_buf('markdown', { '$$', '$$' })
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_win_set_cursor(0, { 1, 2 })
+
+  controller.enable()
+  controller.update({ cursor_row = 1, cursor_col = 2 })
+  vim.wait(100, function()
+    return false
+  end, 5)
+
+  assert_eq(controller.get_state(), 'Hidden', 'empty formula stays Hidden')
+  assert_eq(#h.rpc_calls, 0, 'empty formula never triggers a render request')
+  assert_nil(img.current_id(), 'no image is shown for an empty formula')
+
+  h.teardown()
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
 test('controller ColorScheme clears cache and immediately redraws a visible frame', function()
   local h = setup_controller_harness()
   local buf = make_buf('markdown', { 'Text $a+b$ end' })
