@@ -151,7 +151,7 @@ require('mathpeek').setup({
 | `oversample` | `2.0` | 超采样倍率：按 `oversample` × 终端 cell 像素光栅化，再由终端缩放回显示 cell，从而得到真正的抗锯齿边缘；`1.0` 关闭超采样。非法值（非正数、非数字、`inf`/`NaN`）回退 `2.0` |
 | `max_size` | `{ 80, 24 }` | 预览最大尺寸（cell 列、行）。实际像素预算还会与当前浮窗可用空间取 `math.min`，超限时 daemon 等比缩小，避免浮窗裁剪造成二次压缩 |
 | `position` | `'formula-above'` | 浮窗定位模式，见下文「浮窗定位」 |
-| `align` | `'left'` | 水平对齐：`'left'` / `'center'` / `'right'`，相对当前编辑窗口，见下文「浮窗定位」；非法值回退 `'left'` |
+| `align` | `'left'` | 行间公式的水平对齐：`'left'` / `'center'` / `'right'`，相对当前编辑窗口，见下文「浮窗定位」；行内公式（`$...$` 等）始终左对齐到起始分隔符，不受此选项影响；非法值回退 `'left'` |
 | `border` | `'rounded'` | 浮窗边框，取值同 `nvim_open_win()` 的 `border`（`'rounded'`、`'single'`、`'double'`、`'shadow'`、`'none'`、表等） |
 | `cache_size` | `64` | PNG 结果 LRU 条目上限，键含语言、注入后源码、前导、前景色与像素参数 |
 | `macros` | `{}` | 额外 TeX 宏表：`name = 'body'`，或 `name = { body = '...', nargs = 1, default = '...' }` |
@@ -180,6 +180,9 @@ require('mathpeek').setup({
 `'cursor-below'` 模式下生效，并且以当前编辑窗口为参照（`win_col_start` 为其屏幕起始列，
 `win_width` 为其宽度）：`'left'` 保持原有锚定列（公式起始列或光标列），`'center'` 在编辑窗口内
 居中，`'right'` 贴编辑窗口右侧；后两者最终都会 clamp 到编辑器屏幕范围内。
+`align` 仅作用于行间/块级公式（如 `$$...$$`、`\[...\]`、`\begin{equation}`、Typst 块级公式）；
+行内公式（如 `$...$`、`\(...\)`、Typst 行内 `$...$`）始终按 `'left'` 处理，锚定在公式起始
+分隔符处。
 四角模式（`'top-left'` / `'top-right'` / `'bottom-left'` / `'bottom-right'`）已有明确的水平边，
 不受 `align` 影响。
 

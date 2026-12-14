@@ -30,6 +30,7 @@ local ctrl = {
   last_render_key = nil,
   last_geom = nil, -- { width, height }
   last_range = nil, -- { sr, sc, er, ec } of the formula backing the current frame
+  last_display = nil, -- true for display math, false for inline math
   last_error = nil,
   active_buf = nil,
   active_win = nil,
@@ -50,15 +51,31 @@ function M.sanitize_oversample(value)
   return n
 end
 
+--- Horizontal alignment for the float: `align` only applies to display math.
+--- Inline formulas always anchor to their starting delimiter (`'left'`).
+---@param display boolean|nil
+---@return string
+local function resolve_align(display)
+  if display == false then
+    return 'left'
+  end
+  return ctrl.config.align
+end
+
 --- Extract the float-placement options for `ui/window.lua`.
 ---@param opts table|nil
 ---@return table window_opts
 local function window_opts(opts)
   opts = opts or {}
+  local display = opts.display
+  if display == nil then
+    display = ctrl.last_display
+  end
   return {
     border = ctrl.config.border,
     position = ctrl.config.position,
-    align = ctrl.config.align,
+    align = resolve_align(display),
+    display = display,
     range = opts.range,
     win = opts.win,
     cursor_row = opts.cursor_row,
@@ -221,6 +238,10 @@ local function build_manual_payload(expr, opts)
 end
 
 local function handle_failure(err, opts)
+  opts = opts or {}
+  if opts.display ~= nil then
+    ctrl.last_display = opts.display == true
+  end
   local msg = type(err) == 'table' and err.message or tostring(err or 'render failed')
   ctrl.last_error = msg
   ctrl.last_render_key = nil
@@ -235,6 +256,10 @@ local function handle_failure(err, opts)
 end
 
 local function apply_rendered_png(png_bytes, w, h, cell_w, cell_h, payload_key, opts)
+  opts = opts or {}
+  if opts.display ~= nil then
+    ctrl.last_display = opts.display == true
+  end
   local width_cells = math.max(1, math.ceil(w / cell_w))
   local height_cells = math.max(1, math.ceil(h / cell_h))
 
@@ -286,6 +311,8 @@ end
 
 local function dispatch_render(payload, opts)
   opts = opts or {}
+  opts = vim.tbl_extend('force', opts, { display = payload.display == true })
+  ctrl.last_display = opts.display
   ctrl.seq = ctrl.seq + 1
   local my_seq = ctrl.seq
   local manual = opts.manual == true
@@ -448,18 +475,16 @@ local function reposition_current(win, opts)
   end
   if ctrl.state == 'Shown' or ctrl.state == 'Stale' then
     if img.current_id() ~= nil and window.is_open() and ctrl.last_geom then
-      local geom = window.open_or_update({
-        width = ctrl.last_geom.width,
-        height = ctrl.last_geom.height,
-        border = ctrl.config.border,
-        position = ctrl.config.position,
-        align = ctrl.config.align,
+      local wopts = window_opts({
         range = range,
-        error = (ctrl.state == 'Stale') and ctrl.last_error or nil,
         win = win or opts.win,
         cursor_row = opts.cursor_row,
         cursor_col = opts.cursor_col,
       })
+      wopts.width = ctrl.last_geom.width
+      wopts.height = ctrl.last_geom.height
+      wopts.error = (ctrl.state == 'Stale') and ctrl.last_error or nil
+      local geom = window.open_or_update(wopts)
       if not geom then
         return false
       end
@@ -473,15 +498,15 @@ local function reposition_current(win, opts)
       return true
     end
   elseif ctrl.state == 'ErrorText' and window.is_open() and ctrl.last_error then
-    window.show_error(ctrl.last_error, {
-      border = ctrl.config.border,
-      position = ctrl.config.position,
-      align = ctrl.config.align,
-      range = range,
-      win = win,
-      cursor_row = opts.cursor_row,
-      cursor_col = opts.cursor_col,
-    })
+    window.show_error(
+      ctrl.last_error,
+      window_opts({
+        range = range,
+        win = win,
+        cursor_row = opts.cursor_row,
+        cursor_col = opts.cursor_col,
+      })
+    )
     return true
   end
   return false
@@ -496,6 +521,7 @@ function M.hide()
   ctrl.last_render_key = nil
   ctrl.last_geom = nil
   ctrl.last_range = nil
+  ctrl.last_display = nil
   ctrl.last_error = nil
   ctrl.active_buf = nil
   ctrl.active_win = nil
@@ -553,6 +579,7 @@ function M.update(opts)
   ctrl.active_buf = bufnr
   ctrl.active_win = win
   ctrl.last_range = formula.range
+  ctrl.last_display = formula.display == true
 
   local payload, prep_err = build_pipeline_payload(bufnr, formula, opts)
   if not payload then
@@ -564,6 +591,7 @@ function M.update(opts)
       range = formula.range,
       cursor_row = opts.cursor_row,
       cursor_col = opts.cursor_col,
+      display = formula.display == true,
     })
     return
   end
@@ -606,6 +634,7 @@ function M.render_manual(expr, opts)
   ctrl.active_buf = (win and vim.api.nvim_win_is_valid(win)) and vim.api.nvim_win_get_buf(win) or nil
   -- Manual renders carry no formula range: the float anchors to the cursor row.
   ctrl.last_range = nil
+  ctrl.last_display = payload.display == true
 
   dispatch_render(payload, {
     manual = true,
@@ -892,6 +921,7 @@ end
 function M._reset(test_opts)
   test_opts = test_opts or {}
   M.disable()
+  ctrl.last_display = nil
   ctrl.buf_ticks = {}
   ctrl.debounce_pos = nil
   ctrl.seq = 0

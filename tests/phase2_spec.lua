@@ -963,6 +963,65 @@ test('controller position=formula-above anchors the float above the formula bloc
   vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
+test('controller applies align only to display formulas; inline formulas anchor left at $', function()
+  local h = setup_controller_harness({ config = { align = 'center', position = 'formula-above' } })
+  local orig_open = window.open_or_update
+  local open_calls = {}
+  window.open_or_update = function(opts)
+    table.insert(open_calls, { align = opts.align, range = opts.range })
+    return orig_open(opts)
+  end
+
+  local ok, err = pcall(function()
+    local buf = make_buf('markdown', {
+      'Text $a+b$ end',
+      '',
+      '$$',
+      'x+y',
+      '$$',
+    })
+    vim.api.nvim_win_set_buf(0, buf)
+    vim.api.nvim_win_set_cursor(0, { 1, 8 })
+
+    controller.enable()
+    vim.wait(200, function()
+      return controller.get_state() == 'Shown'
+    end, 5)
+    assert_eq(controller.get_state(), 'Shown')
+    assert_eq(#open_calls, 1, 'inline formula opened the float once')
+    assert_eq(open_calls[1].align, 'left', 'inline formula forces align=left despite config center')
+
+    -- The float must be anchored at the starting '$' of the inline formula
+    -- (1-based screen column 6 -> 0-based float column 5).
+    local cfg = vim.api.nvim_win_get_config(window.winid())
+    assert_eq(cfg.col, 5, 'inline float anchors at the starting $ column')
+
+    -- Pure reposition (same formula) must keep the inline left alignment.
+    local before_reposition = #open_calls
+    controller.on_win_scrolled({ cursor_row = 1, cursor_col = 9 })
+    assert_true(#open_calls > before_reposition, 'scroll reposition updates the float')
+    assert_eq(open_calls[#open_calls].align, 'left', 'reposition keeps inline align=left')
+
+    -- Display math honours the configured align.
+    vim.api.nvim_win_set_cursor(0, { 4, 1 })
+    controller.update({ cursor_row = 4, cursor_col = 2 })
+    vim.wait(200, function()
+      return controller.get_state() == 'Shown' and open_calls[#open_calls].align == 'center'
+    end, 5)
+    assert_eq(controller.get_state(), 'Shown')
+    assert_eq(open_calls[#open_calls].align, 'center', 'display formula uses configured align=center')
+    local display_cfg = vim.api.nvim_win_get_config(window.winid())
+    assert_true(display_cfg.col ~= 5, 'display float is not anchored at the inline start column')
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  window.open_or_update = orig_open
+  controller.hide()
+  h.teardown()
+  assert_true(ok, tostring(err))
+end)
+
 test('no unexpected global variables leaked by Phase 2 modules', function()
   local allowed_new = {
     loaded_mathpeek = true,
