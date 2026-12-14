@@ -569,13 +569,18 @@ function M.update(opts)
     return
   end
 
-  local formula = extract.at_cursor({
+  local extract_opts = {
     win = win,
     bufnr = bufnr,
     row = opts.row,
     col = opts.col,
     filetype = ft,
-  })
+  }
+  if ft == 'tex' or ft == 'plaintex' or ft == 'latex' then
+    local defs = macro.collect(bufnr, ctrl.config)
+    extract_opts.env_macros = macro.extract_env_macros(defs)
+  end
+  local formula = extract.at_cursor(extract_opts)
 
   if not formula then
     M.hide()

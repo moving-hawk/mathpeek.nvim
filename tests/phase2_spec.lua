@@ -202,6 +202,57 @@ test('scanner handles LaTeX delimiters, comments, escapes, align/gather normaliz
   assert_eq(fun.cursor, 13)
 end)
 
+test('scanner extracts custom environment macros with TeX boundaries, comments, and escapes', function()
+  local env_macros = {
+    { open = '\\bea', close = '\\eea', env = 'eqnarray' },
+    { open = '\\be', close = '\\ee', env = 'equation' },
+  }
+  local lines = {
+    '\\bea\\label{eq:1}',
+    ' V(\\varphi,\\sigma) &= x \\eea',
+    '\\bea y',
+    '% \\eea in comment ignored',
+    'z \\eea',
+    '% \\bea ignored \\eea',
+    '\\\\bea escaped \\eea',
+    '\\bea unclosed',
+  }
+
+  local amp_col = lines[2]:find('&', 1, true) - 1
+  local f = scanner.scan_lines(lines, 1, amp_col, { filetype = 'tex', env_macros = env_macros })
+  assert_true(f ~= nil, 'custom environment macro extracted')
+  assert_eq(f.lang, 'latex')
+  assert_eq(f.display, true)
+  assert_eq(f.custom_env, true, 'custom_env marker set')
+  assert_eq(f.src, '\\begin{align*}\\label{eq:1}\n V(\\varphi,\\sigma) &= x \\end{align*}')
+  assert_eq(f.src:sub(f.cursor + 1, f.cursor + 1), '&', 'cursor offset lands on & in rewritten src')
+  assert_eq(f.range[1], 0)
+  assert_eq(f.range[2], 0)
+  assert_eq(f.range[3], 1)
+  assert_eq(f.range[4], #lines[2], 'range covers through the close macro')
+
+  -- A close macro inside a % comment does not close the environment.
+  local f_comment = scanner.scan_lines(lines, 4, 1, { filetype = 'tex', env_macros = env_macros })
+  assert_true(f_comment ~= nil, 'commented-out close macro ignored')
+  assert_eq(f_comment.src, '\\begin{align*} y\n% \\eea in comment ignored\nz \\end{align*}')
+
+  -- Macros in comment-only lines never start an environment.
+  assert_nil(scanner.scan_lines(lines, 5, 2, { filetype = 'tex', env_macros = env_macros }))
+  assert_nil(scanner.scan_lines(lines, 6, 8, { filetype = 'tex', env_macros = env_macros }))
+
+  -- Escaped \\bea is not a macro; an unclosed \bea is never returned.
+  assert_nil(scanner.scan_lines(lines, 6, 12, { filetype = 'tex', env_macros = env_macros }))
+  assert_nil(scanner.scan_lines(lines, 7, 6, { filetype = 'tex', env_macros = env_macros }))
+
+  -- The short \be does not match the \bea inside the escaped line either, and a
+  -- valid \be ... \ee pair uses the equation wrapper.
+  local lines2 = { '\\be x \\ee' }
+  local feq = scanner.scan_lines(lines2, 0, 4, { filetype = 'tex', env_macros = env_macros })
+  assert_true(feq ~= nil)
+  assert_eq(feq.src, '\\begin{equation} x \\end{equation}')
+  assert_eq(feq.src:sub(feq.cursor + 1, feq.cursor + 1), 'x')
+end)
+
 test('scanner handles Typst inline/display, comments, strings, raw spans, and unclosed math', function()
   local lines = {
     '// $in_line_comment$',
@@ -725,6 +776,32 @@ test('controller keeps Hidden and skips render for an empty formula', function()
   assert_eq(controller.get_state(), 'Hidden', 'empty formula stays Hidden')
   assert_eq(#h.rpc_calls, 0, 'empty formula never triggers a render request')
   assert_nil(img.current_id(), 'no image is shown for an empty formula')
+
+  h.teardown()
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+test('controller passes custom environment macros from the LaTeX preamble to extraction', function()
+  local h = setup_controller_harness()
+  local buf = make_buf('latex', {
+    '\\newcommand{\\bea}{\\begin{eqnarray}}',
+    '\\newcommand{\\eea}{\\end{eqnarray}}',
+    '\\bea\\label{eq:1}',
+    ' V(\\varphi,\\sigma) &= x \\eea',
+  })
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_win_set_cursor(0, { 4, 10 })
+
+  controller.enable()
+  vim.wait(200, function()
+    return controller.get_state() == 'Shown'
+  end, 5)
+  assert_eq(controller.get_state(), 'Shown', 'custom environment formula renders')
+  assert_eq(#h.rpc_calls, 1)
+  local req_src = h.rpc_calls[1].source
+  assert_true(req_src:find('\\begin{align*}', 1, true) == 1, 'request source uses canonical align* wrapper')
+  assert_true(req_src:find('\\label{eq:1}', 1, true) ~= nil, 'label preserved in request source')
+  assert_true(req_src:find('\\mathpeekcursor', 1, true) ~= nil, 'cursor placeholder preserved')
 
   h.teardown()
   vim.api.nvim_buf_delete(buf, { force = true })

@@ -18,6 +18,13 @@ M.ENV_RULES = {
   ['multline*'] = { mode = 'rewrite', target = 'gathered', display = true },
 }
 
+-- MiTeX does not define eqnarray; canonicalize it to a supported AMS top-level
+-- display environment when wrapping custom environment macro bodies.
+local CUSTOM_ENV_TARGETS = {
+  eqnarray = 'align*',
+  ['eqnarray*'] = 'align*',
+}
+
 local function is_blank_line(line)
   return line == nil or line:match('^%s*$') ~= nil
 end
@@ -196,6 +203,128 @@ local function find_markdown_fence_state(lines, target_row, max_lookback)
     return true, fence_lang, open_row, nil, (target_row == open_row)
   end
   return false, nil, nil, nil, false
+end
+
+--- Scan the bounded window for custom math-environment macros (`\bea` / `\eea`).
+--- Matches require TeX macro-name boundaries and ignore escaped or commented-out
+--- occurrences. An environment is only returned when the matching open/close
+--- pair is complete and the cursor lies within its span.
+local function scan_custom_envs(lines, row, col, win_start, win_end, opts)
+  local env_macros = opts and opts.env_macros
+  if type(env_macros) ~= 'table' or #env_macros == 0 then
+    return nil
+  end
+
+  local patterns = {}
+  for _, spec in ipairs(env_macros) do
+    if
+      type(spec) == 'table'
+      and type(spec.open) == 'string'
+      and #spec.open > 0
+      and type(spec.close) == 'string'
+      and #spec.close > 0
+    then
+      patterns[#patterns + 1] = { text = spec.open, kind = 'open', spec = spec }
+      patterns[#patterns + 1] = { text = spec.close, kind = 'close', spec = spec }
+    end
+  end
+  if #patterns == 0 then
+    return nil
+  end
+  table.sort(patterns, function(a, b)
+    if #a.text ~= #b.text then
+      return #a.text > #b.text
+    end
+    if a.text ~= b.text then
+      return a.text < b.text
+    end
+    return a.kind < b.kind
+  end)
+
+  local stack = {} -- open events: { spec = spec, sr = row0, sc = col0 }
+
+  local function build_formula(open_ev, close_r, close_start_col, close_text)
+    local sr, sc = open_ev.sr, open_ev.sc
+    local open_text = open_ev.spec.open
+    local env = open_ev.spec.env
+    local target = CUSTOM_ENV_TARGETS[env] or env
+    local body = M.slice_lines(lines, sr, sc + #open_text, close_r, close_start_col)
+    local prefix = '\\begin{' .. target .. '}'
+    local suffix = '\\end{' .. target .. '}'
+    local src = prefix .. body .. suffix
+    local raw_cursor = M.offset_in_lines(lines, sr, sc, row, col)
+    local cursor
+    if raw_cursor < #open_text then
+      cursor = 0
+    elseif raw_cursor <= #open_text + #body then
+      cursor = #prefix + (raw_cursor - #open_text)
+    else
+      cursor = #prefix + #body
+    end
+    cursor = math.max(0, math.min(#src, cursor))
+    return {
+      lang = 'latex',
+      src = src,
+      expr = src,
+      cursor = cursor,
+      cursor_offset = cursor,
+      range = { sr, sc, close_r, close_start_col + #close_text },
+      display = true,
+      custom_env = true,
+    }
+  end
+
+  for r = win_start, win_end do
+    local line = lines[r + 1] or ''
+    local len = #line
+    local limit = len
+    for j = 1, len do
+      if line:sub(j, j) == '%' and not is_escaped(line, j) then
+        limit = j - 1
+        break
+      end
+    end
+
+    local i = 1
+    while i <= limit do
+      if line:sub(i, i) == '\\' and not is_escaped(line, i) then
+        local matched = nil
+        for _, pat in ipairs(patterns) do
+          local text = pat.text
+          local end_i = i + #text - 1
+          if end_i <= limit and line:sub(i, end_i) == text then
+            local after = line:sub(end_i + 1, end_i + 1)
+            if after == '' or not after:match('^[A-Za-z]$') then
+              matched = pat
+              break
+            end
+          end
+        end
+        if matched then
+          if matched.kind == 'open' then
+            stack[#stack + 1] = { spec = matched.spec, sr = r, sc = i - 1 }
+          else
+            local open_ev = stack[#stack]
+            if open_ev and open_ev.spec == matched.spec then
+              stack[#stack] = nil
+              local close_start_col = i - 1
+              local close_end_col = close_start_col + #matched.text
+              if pos_in_range(row, col, open_ev.sr, open_ev.sc, r, close_end_col, true) then
+                return build_formula(open_ev, r, close_start_col, matched.text)
+              end
+            end
+          end
+          i = i + #matched.text
+        else
+          i = i + 1
+        end
+      else
+        i = i + 1
+      end
+    end
+  end
+
+  return nil
 end
 
 --- Build byte-skip ranges on a single line for Markdown inline backtick spans or LaTeX comments.
@@ -593,6 +722,10 @@ local function scan_latex_or_markdown(lines, row, col, opts)
     end
   end
 
+  local custom = scan_custom_envs(lines, row, col, win_start, win_end, opts)
+  if custom then
+    return custom
+  end
   return nil
 end
 
@@ -801,20 +934,29 @@ function M.scan_lines(lines, row, col, opts)
   return scan_latex_or_markdown(lines, row, col, {
     is_markdown = is_md == true or ft == 'markdown' or ft == 'rmd' or ft == 'quarto',
     window_lines = opts.window_lines,
+    env_macros = opts.env_macros,
   })
 end
 
 --- Scan a Neovim buffer around (row, col) (0-indexed).
+--- Accepts either `(bufnr, row, col, opts)` or the legacy positional
+--- `(bufnr, row, col, filetype, opts)` form.
 ---@param bufnr number
 ---@param row number 0-indexed
 ---@param col number 0-indexed byte col
+---@param filetype_or_opts string|table|nil
 ---@param opts table|nil
 ---@return table|nil Formula
-function M.scan_buffer(bufnr, row, col, opts)
+function M.scan_buffer(bufnr, row, col, filetype_or_opts, opts)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return nil
   end
-  opts = vim.tbl_extend('force', {}, opts or {})
+  if type(filetype_or_opts) == 'string' then
+    opts = vim.tbl_extend('force', {}, opts or {})
+    opts.filetype = opts.filetype or filetype_or_opts
+  else
+    opts = vim.tbl_extend('force', {}, filetype_or_opts or {})
+  end
   opts.filetype = opts.filetype or vim.bo[bufnr].filetype
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   return M.scan_lines(lines, row, col, opts)

@@ -648,6 +648,123 @@ function M.collect(bufnr, config)
   return merged
 end
 
+local MATH_ENV_NAMES = {
+  'equation',
+  'equation*',
+  'align',
+  'align*',
+  'alignat',
+  'alignat*',
+  'gather',
+  'gather*',
+  'multline',
+  'multline*',
+  'flalign',
+  'flalign*',
+  'eqnarray',
+  'eqnarray*',
+  'displaymath',
+  'math',
+  'split',
+}
+
+local MATH_ENV_SET = {}
+for _, env in ipairs(MATH_ENV_NAMES) do
+  MATH_ENV_SET[env] = true
+end
+
+local function env_macro_body(value)
+  if type(value) == 'string' then
+    return value
+  end
+  if type(value) ~= 'table' then
+    return nil
+  end
+  if (tonumber(value.nargs) or 0) ~= 0 then
+    return nil
+  end
+  local body = value.body
+  if type(body) == 'string' then
+    return body
+  elseif type(body) == 'table' then
+    return M.serialize(body)
+  end
+  return nil
+end
+
+--- Extract zero-argument macros whose body is a single math environment
+--- opener/closer (`\begin{env}` / `\end{env}`), paired per environment.
+--- Returns entries sorted by descending `open` length so shorter macros never
+--- shadow longer ones.
+---@param defs table|nil map of macro name -> { nargs?, body? } or string
+---@return table[] pairs { open = string, close = string, env = string }
+function M.extract_env_macros(defs)
+  local result = {}
+  if type(defs) ~= 'table' then
+    return result
+  end
+
+  local opens_by_env = {}
+  local closes_by_env = {}
+  local names = {}
+  for key in pairs(defs) do
+    names[#names + 1] = key
+  end
+  table.sort(names, function(a, b)
+    return tostring(a) < tostring(b)
+  end)
+
+  for _, key in ipairs(names) do
+    local name = normalize_macro_name(key)
+    local body_src = name and env_macro_body(defs[key]) or nil
+    if body_src then
+      body_src = vim.trim(body_src)
+      local env = body_src:match('^\\begin%s*%{([%w%*]+)%}$')
+      if env and MATH_ENV_SET[env] then
+        opens_by_env[env] = opens_by_env[env] or {}
+        table.insert(opens_by_env[env], name)
+      else
+        env = body_src:match('^\\end%s*%{([%w%*]+)%}$')
+        if env and MATH_ENV_SET[env] then
+          closes_by_env[env] = closes_by_env[env] or {}
+          table.insert(closes_by_env[env], name)
+        end
+      end
+    end
+  end
+
+  local envs = {}
+  for env in pairs(opens_by_env) do
+    if closes_by_env[env] and #closes_by_env[env] > 0 then
+      envs[#envs + 1] = env
+    end
+  end
+  table.sort(envs)
+
+  for _, env in ipairs(envs) do
+    local opens = opens_by_env[env]
+    local closes = closes_by_env[env]
+    for i = 1, math.min(#opens, #closes) do
+      result[#result + 1] = {
+        open = opens[i],
+        close = closes[i],
+        env = env,
+      }
+    end
+  end
+
+  table.sort(result, function(a, b)
+    if #a.open ~= #b.open then
+      return #a.open > #b.open
+    end
+    if a.open ~= b.open then
+      return a.open < b.open
+    end
+    return a.env < b.env
+  end)
+  return result
+end
+
 local function substitute_params(body_tokens, args)
   local out = {}
   for _, tok in ipairs(body_tokens) do

@@ -70,6 +70,7 @@ local window = require('mathpeek.ui.window')
 local rpc = require('mathpeek.rpc')
 local controller = require('mathpeek.controller')
 local extract = require('mathpeek.extract')
+local macro = require('mathpeek.macro')
 local mathpeek = require('mathpeek')
 
 -- ---------------------------------------------------------------------------
@@ -2254,6 +2255,112 @@ test('extract ignores an unclosed $$ whose error node swallows \\end{document}',
     'scanner fallback must not extract trailing \\end{document}'
   )
   vim.api.nvim_buf_delete(buf2, { force = true })
+end)
+
+test('macro.extract_env_macros pairs begin/end environment macros and sorts by open length', function()
+  macro._reset()
+  local defs = macro.parse_definitions([[
+    \newcommand{\bea}{\begin{eqnarray}}
+    \newcommand{\eea}{\end{eqnarray}}
+    \def\be{\begin{equation}}
+    \def\ee{\end{equation}}
+    \newcommand{\swap}[1]{\begin{align}#1\end{align}}
+    \newcommand{\notenv}{\mathrm{foo}}
+  ]])
+  local pairs_list = macro.extract_env_macros(defs)
+  assert_eq(#pairs_list, 2, 'only the two environment macro pairs')
+  assert_eq(pairs_list[1].open, '\\bea', 'longest open macro first')
+  assert_eq(pairs_list[1].close, '\\eea', 'bea closes with eea')
+  assert_eq(pairs_list[1].env, 'eqnarray', 'bea environment')
+  assert_eq(pairs_list[2].open, '\\be', 'shorter open macro second')
+  assert_eq(pairs_list[2].close, '\\ee', 'be closes with ee')
+  assert_eq(pairs_list[2].env, 'equation', 'be environment')
+
+  -- Simple string values are accepted too; nargs ~= 0 and non-env bodies are ignored.
+  local string_defs = macro.extract_env_macros({
+    ['\\be'] = '\\begin{equation}',
+    ['\\ee'] = '\\end{equation}',
+    ['\\gath'] = { nargs = 0, body = '\\begin{gather}' },
+    ['\\ge'] = { nargs = 0, body = '\\end{gather}' },
+    ['\\needsarg'] = { nargs = 1, body = '\\begin{align}' },
+    ['\\text'] = 'hello',
+  })
+  assert_eq(#string_defs, 2, 'string definitions are paired')
+  assert_eq(string_defs[1].open, '\\gath', 'string/token pairs sorted by open length')
+  assert_eq(string_defs[1].env, 'gather')
+  assert_eq(string_defs[2].open, '\\be')
+  assert_eq(string_defs[2].env, 'equation')
+end)
+
+test('extract auto-unwraps custom environment macros from a LaTeX preamble', function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].filetype = 'latex'
+  local body_line = ' V(\\varphi,\\sigma) &= x \\eea'
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+    '\\newcommand{\\bea}{\\begin{eqnarray}}',
+    '\\newcommand{\\eea}{\\end{eqnarray}}',
+    '\\def\\be{\\begin{equation}}',
+    '\\def\\ee{\\end{equation}}',
+    '',
+    '\\bea\\label{eq:1}',
+    body_line,
+  })
+  local env_macros = macro.extract_env_macros(macro.collect(buf, {}))
+  local amp_col = body_line:find('&', 1, true) - 1
+  local f = extract.at_cursor({ bufnr = buf, row = 6, col = amp_col, env_macros = env_macros })
+  assert_true(f ~= nil, 'custom environment formula extracted')
+  assert_eq(f.lang, 'latex')
+  assert_eq(f.display, true)
+  assert_eq(f.custom_env, true, 'marked as custom environment')
+  assert_eq(f.range[1], 5, 'range starts on the open macro line')
+  assert_eq(f.range[2], 0, 'range starts at the open macro')
+  assert_eq(f.range[3], 6, 'range ends on the close macro line')
+  assert_eq(f.range[4], #body_line, 'range ends after the close macro')
+  assert_true(f.src:find('\\begin{align*}', 1, true) == 1, 'eqnarray canonicalized to align*')
+  assert_true(f.src:sub(-12) == '\\end{align*}', 'closing environment canonicalized')
+  assert_true(f.src:find('V(\\varphi,\\sigma) &= x', 1, true) ~= nil, 'body preserved')
+  assert_eq(f.src:sub(f.cursor + 1, f.cursor + 1), '&', 'cursor offset accurately maps into src')
+  assert_eq(f.cursor_offset, f.cursor, 'cursor_offset mirrors cursor')
+
+  -- extract.at_cursor also auto-collects buffer preamble macros when the caller
+  -- does not supply opts.env_macros explicitly.
+  local f_auto = extract.at_cursor({ bufnr = buf, row = 6, col = amp_col })
+  assert_true(f_auto ~= nil, 'env macros auto-collected from the LaTeX buffer preamble')
+  assert_eq(f_auto.custom_env, true)
+  assert_eq(f_auto.src, f.src)
+
+  -- A short \be macro must not match inside \bea.
+  local short_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[short_buf].filetype = 'latex'
+  vim.api.nvim_buf_set_lines(short_buf, 0, -1, false, {
+    '\\def\\be{\\begin{equation}}',
+    '\\def\\ee{\\end{equation}}',
+    '\\bea x & y \\ee',
+  })
+  local short_env_macros = macro.extract_env_macros(macro.collect(short_buf, {}))
+  assert_nil(
+    extract.at_cursor({ bufnr = short_buf, row = 2, col = 3, env_macros = short_env_macros }),
+    '\\be must not match \\bea'
+  )
+
+  -- An unclosed custom environment macro yields no formula.
+  local open_buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[open_buf].filetype = 'latex'
+  vim.api.nvim_buf_set_lines(open_buf, 0, -1, false, {
+    '\\newcommand{\\bea}{\\begin{eqnarray}}',
+    '\\newcommand{\\eea}{\\end{eqnarray}}',
+    '\\bea',
+    'x & y',
+  })
+  local open_env_macros = macro.extract_env_macros(macro.collect(open_buf, {}))
+  assert_nil(
+    extract.at_cursor({ bufnr = open_buf, row = 3, col = 0, env_macros = open_env_macros }),
+    'unclosed custom environment macro returns nil'
+  )
+
+  vim.api.nvim_buf_delete(buf, { force = true })
+  vim.api.nvim_buf_delete(short_buf, { force = true })
+  vim.api.nvim_buf_delete(open_buf, { force = true })
 end)
 
 test('no unexpected global variables leaked by mathpeek modules', function()

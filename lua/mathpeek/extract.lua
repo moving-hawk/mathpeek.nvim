@@ -2,6 +2,7 @@
 local M = {}
 
 local scanner = require('mathpeek.scanner')
+local macro = require('mathpeek.macro')
 
 -- Centralized Treesitter node type table per injected/root language.
 M.TS_NODE_TYPES = {
@@ -76,7 +77,10 @@ end
 -- LaTeX math delimiter. Error-recovering Treesitter nodes can swallow
 -- following document text (e.g. an unclosed `$$` swallowing `\end{document}`),
 -- so extraction must verify the closer before trusting the node range.
-local function has_closing_delimiter(text)
+local function has_closing_delimiter(text, custom_env)
+  if custom_env == true then
+    return true
+  end
   if type(text) ~= 'string' or text == '' then
     return false
   end
@@ -303,7 +307,7 @@ local function scanner_formula_is_closed(bufnr, formula)
   if raw:match('^%s*```') or raw:match('^%s*~~~') then
     return true
   end
-  return has_closing_delimiter(raw)
+  return has_closing_delimiter(raw, formula.custom_env == true)
 end
 
 --- Extract the math formula at the cursor in `bufnr` (or current buffer).
@@ -342,9 +346,14 @@ function M.at_cursor(opts)
     end
   end
 
+  local env_macros = opts.env_macros
+  if env_macros == nil and (ft == 'tex' or ft == 'plaintex' or ft == 'latex') then
+    env_macros = macro.extract_env_macros(macro.collect(bufnr))
+  end
   local scanned = scanner.scan_buffer(bufnr, row, col, {
     filetype = ft,
     window_lines = opts.window_lines,
+    env_macros = env_macros,
   })
   if scanned and scanned.lang == 'latex' and not scanner_formula_is_closed(bufnr, scanned) then
     return nil
