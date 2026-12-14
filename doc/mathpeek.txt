@@ -1,0 +1,301 @@
+*mathpeek.txt*	Neovim 0.13+ 浮窗数学公式实时预览	*mathpeek*
+
+mathpeek.nvim 在光标进入 Markdown / LaTeX / Typst 公式时，于旁侧浮窗即时渲染公
+式，并在渲染结果中实时标出编辑光标位置。渲染由常驻 Rust 守护进程完成（内嵌
+mitex 与 typst），不依赖 TeXLive、Node、ImageMagick 或 Typst CLI。
+
+设计背景、状态机与 MVP 边界见仓库中的 DESIGN.md；安装配置速览见 README.md。
+
+==============================================================================
+简介						*mathpeek-intro*
+
+- 只做「光标所在公式」的预览：不替换正文、不预览整页或多公式。
+- LaTeX（.tex / .md）先由 mitex 转成 Typst，Typst（.typ）原生直通，两条通路
+  最终都由 Typst 排版并光栅化为 PNG。
+- 公式提取优先使用 Treesitter；parser 缺失或光标处是半截输入时，回落到只在光
+  标附近有限行窗口内扫描的局部扫描器。
+- 任何失败（编译错误、RPC 超时、daemon 崩溃）都保留上一帧有效图像，浮窗边框转
+  为 DiagnosticWarn 并在 footer 显示错误，不会闪烁清屏。
+- 常驻 daemon 消除冷启动；单飞合并请求、LRU 缓存与防抖避免重复渲染。
+- 不定义任何默认按键映射。
+
+==============================================================================
+环境要求					*mathpeek-requirements*
+
+- Neovim >= 0.13.0。插件依赖 'vim.ui.img'、'vim.tty'、'vim.system'、
+  'vim.treesitter'、'vim.base64'、'vim.pack'。低于 0.13 的 Neovim 上
+  'plugin/mathpeek.lua' 静默退出，不定义任何命令。
+- 终端必须支持 Kitty 图形协议：Kitty、Ghostty、WezTerm。tmux / screen 默认不
+  透传图形，不支持 Sixel、iTerm2 图形协议与 GUI 前端。
+- Rust 工具链为可选项：仅本地源码构建、或预编译二进制下载失败回退 cargo 构建时
+  需要。使用预编译 release 下载路径时需要 'curl'。
+- Treesitter 的 latex / typst parser 为可选项（markdown_inline 由 Neovim 自
+  带）；缺失只影响提取精度，自动使用局部扫描器。
+
+==============================================================================
+安装						*mathpeek-install*
+
+插件自带 daemon 安装器：:MathpeekInstall 从 GitHub Releases 下载预编译二进制
+（linux / macOS 的 x86_64 与 aarch64），校验 SHA-256 后落到插件目录的 bin/。
+下载失败或平台无预编译产物时，回退到在 daemon/ 内执行
+cargo build --release --locked。可用 :checkhealth mathpeek 查看结果。
+
+Neovim 0.13 原生 vim.pack（推荐）~
+
+把下面内容放进 init.lua。钩子必须在 vim.pack.add() 之前注册（lockfile 自动安
+装场景同样生效）： >lua
+    vim.api.nvim_create_autocmd('PackChanged', {
+      callback = function(ev)
+        local kind = ev.data.kind
+        if kind ~= 'install' and kind ~= 'update' then
+          return
+        end
+        -- 钩子里要用插件命令，先显式加载插件
+        if not ev.data.active then
+          vim.cmd.packadd('mathpeek.nvim')
+        end
+        vim.cmd('MathpeekInstall')
+      end,
+    })
+
+    vim.pack.add({
+      { src = 'https://github.com/mathpeek/mathpeek.nvim' },
+    })
+
+    require('mathpeek').setup({})
+<
+
+lazy.nvim ~
+
+>lua
+    {
+      'mathpeek/mathpeek.nvim',
+      version = false,
+      build = function()
+        require('mathpeek.install').install()
+      end,
+      config = function()
+        require('mathpeek').setup({})
+      end,
+    }
+<
+若 lazy 的 build 阶段取不到插件模块，去掉 build 字段，安装后手动执行一次
+:MathpeekInstall。
+
+本地源码构建 ~
+
+>bash
+    git clone https://github.com/mathpeek/mathpeek.nvim ~/src/mathpeek.nvim
+    (cd ~/src/mathpeek.nvim/daemon && cargo build --release --locked)
+<
+随后用 'vim.opt.rtp:prepend()' 把该目录加入 'runtimepath' 并调用
+'require("mathpeek").setup()'。也可执行 :MathpeekInstall source 让插件在
+daemon/ 内构建。
+
+daemon 二进制查找顺序 ~
+
+1. 'daemon.path' 配置的路径；
+2. 插件目录 bin/mathpeek-daemon（:MathpeekInstall 下载产物）；
+3. 插件目录 daemon/target/release/mathpeek-daemon；
+4. 插件目录 daemon/target/debug/mathpeek-daemon。
+
+==============================================================================
+配置						*mathpeek-setup*
+
+调用 'require("mathpeek").setup(opts)' 启用插件；用户配置会深度合并到下列默
+认值上。:MathpeekEnable / :MathpeekDisable / :MathpeekToggle 可在运行时切换。
+
+>lua
+    require('mathpeek').setup({
+      enabled = true,
+      filetypes = { 'markdown', 'tex', 'plaintex', 'latex', 'typst' },
+      modes = { 'n', 'i' },
+      debounce_ms = 40,
+      scale = 1.0,
+      max_size = { 80, 24 },
+      border = 'rounded',
+      cache_size = 64,
+      macros = {},
+      macro_files = {},
+      texlab = 'auto',
+      daemon = {
+        path = nil,
+        timeout_ms = 2000,
+      },
+      default_cell_px = { 10, 20 },
+    })
+<
+
+选项说明 ~
+
+'enabled' (boolean, 默认 true)~
+	setup() 后是否立即启用光标驱动预览。false 等价于启动即停用。
+
+'filetypes' (string[], 默认 markdown/tex/plaintex/latex/typst)~
+	生效的 'filetype'。空表表示全部启用。
+
+'modes' (string[], 默认 { 'n', 'i' })~
+	生效的模式，按模式名首字符匹配。空表表示全部启用。
+
+'debounce_ms' (number, 默认 40)~
+	TextChangedI 的尾沿防抖毫秒数。首次进入公式立即渲染，不等待防抖。
+
+'scale' (number, 默认 1.0)~
+	渲染缩放，1em 约等于 'scale' × 终端 cell 高度。
+
+'max_size' (number[2], 默认 { 80, 24 })~
+	预览最大尺寸，单位为 cell（列、行）。超限时 daemon 等比缩小。
+
+'border' (string|table, 默认 'rounded')~
+	浮窗边框，取值同 |nvim_open_win()| 的 border，例如 'rounded'、
+	'single'、'double'、'shadow'、'none'。
+
+'cache_size' (number, 默认 64)~
+	PNG 结果 LRU 条目上限。键包含语言、注入光标占位后的源码、前导、前景色、像素
+	参数与最大尺寸。
+
+'macros' (table, 默认 {})~
+	额外 TeX 宏表。值为字符串时按 0 参数宏展开；也可用表形式
+	{ body = '...', nargs = 1, default = '...' }。宏来源优先级：当前缓冲区定
+	义 > 'macros' > 'macro_files' > texlab 补充。
+
+'macro_files' (string[], 默认 {})~
+	额外宏文件路径列表，按文件 mtime 缓存解析结果。
+
+'texlab' (string|boolean, 默认 'auto')~
+	'auto' 时自动探测已附着的 texlab LSP 客户端，用于定位外部宏文件与查询宏定
+	义；false 完全禁用。全部异步，永不阻塞渲染。
+
+'daemon.path' (string|nil, 默认 nil)~
+	显式指定 daemon 可执行文件。nil 时按上文的查找顺序自动定位。
+
+'daemon.timeout_ms' (number, 默认 2000)~
+	单请求超时（毫秒）。超时后杀掉 daemon 进程、保留旧帧，并在下次请求时惰性重
+	启。
+
+'default_cell_px' (number[2], 默认 { 10, 20 })~
+	终端 cell 像素尺寸的兜底值。正常路径通过 vim.tty 的 CSI 16 t 查询获得，查询
+	失败或无响应时使用该值。
+
+>lua
+    require('mathpeek').setup({
+      scale = 1.2,
+      max_size = { 60, 18 },
+      macros = {
+        R = '\\mathbb{R}',
+        norm = { body = '\\left\\lVert #1 \\right\\rVert', nargs = 1 },
+      },
+    })
+<
+
+==============================================================================
+命令与 API					*mathpeek-commands*
+
+命令 ~
+
+:MathpeekRender [typst|latex] {expr}~
+	手动渲染单条公式到浮窗。省略语言时按 LaTeX 处理；{expr} 为公式内部内容，
+	不含 $ 定界符。语言名支持 Tab 补全。示例： >
+	    :MathpeekRender \frac{a}{b}
+	    :MathpeekRender typst sum_(i=1)^n i
+<
+:MathpeekHide~
+	隐藏浮窗并释放当前图像 id。
+
+:MathpeekEnable~
+	启用光标驱动的自动预览（注册 autocmd）。
+
+:MathpeekDisable~
+	停用自动预览并删除 autocmd augroup，同时释放图像。
+
+:MathpeekToggle~
+	切换自动预览开关。
+
+:MathpeekInstall [source|--source]~
+	安装 daemon：默认下载预编译二进制并校验 SHA-256；source 或 --source 强制
+	本地 cargo 构建。
+
+公开 Lua API ~
+
+'require("mathpeek").setup(opts)'~
+	合并配置并启用预览，返回生效配置表。
+
+'require("mathpeek").enable()'~
+	启用自动预览；会先按当前配置重新初始化控制器。
+
+'require("mathpeek").disable()'~
+	停用自动预览并清理其 autocmd augroup。
+
+'require("mathpeek").toggle()'~
+	切换自动预览，返回切换后的布尔状态。
+
+'require("mathpeek").is_enabled()'~
+	返回自动预览是否启用。
+
+'require("mathpeek").get_config()'~
+	返回当前生效配置表。
+
+'require("mathpeek").render_expr(expr, opts)'~
+	手动渲染单条公式。opts 可含 lang（'latex' 或 'typst'）、display、
+	preamble、root、win 与 on_done(ok, res)。成功时 on_done(true, res)，
+	res 含 img_id、winid、width_px、height_px、width_cells、
+	height_cells；失败时 on_done(false, err)，err.kind 为 convert /
+	compile / import / timeout / protocol / ui 之一。
+
+'require("mathpeek").hide()'~
+	隐藏浮窗并释放当前图像。
+
+==============================================================================
+健康检查					*mathpeek-health*
+
+执行 >vim
+    :checkhealth mathpeek
+< 逐项报告：
+
+- Neovim 版本是否满足 >= 0.13；
+- 'vim.ui.img' 是否可用（不可用通常意味着终端不支持 Kitty 图形协议，或当前会
+  话没有图形终端）；
+- 'vim.tty.request' 是否可用，以及当前 cell 像素尺寸（测量失败时回退
+  'default_cell_px'）；
+- markdown_inline / latex / typst Treesitter parser 是否安装（可选）；
+- daemon 二进制路径与 hello 握手结果（协议号、版本号）；
+- texlab 是否存在或已附着（可选增强）；
+- LRU 缓存条目数与命中统计。
+
+常见故障 ~
+
+浮窗完全不出现~
+	先看 'vim.ui.img is available'；仅 Kitty / Ghostty / WezTerm 可用，tmux /
+	screen 默认不透传。
+
+'mathpeek-daemon binary not found'~
+	执行 :MathpeekInstall，或在 daemon/ 目录内运行 cargo build --release
+	--locked。
+
+protocol mismatch~
+	daemon 与插件版本错配；重新 :MathpeekInstall 或重新构建。
+
+公式编译失败但浮窗仍在~
+	属预期行为（失败保帧）。查看浮窗 footer 的错误信息；冷门命令可用 'macros'
+	配置改写成已支持形式。
+
+首帧失败只显示文本错误浮窗~
+	说明该公式第一次就没有成功渲染；修正公式或补宏定义后再次移动光标。
+
+==============================================================================
+已知限制					*mathpeek-limitations*
+
+- 不支持 tmux / screen 图形透传、Sixel / iTerm2 协议、GUI 前端。
+- 不做正文内 conceal / extmark 替换渲染，也不做整页或多公式同时预览。
+- 不支持 TeX 宏编程（如 \catcode、\expandafter、\if…）以及 TikZ /
+  pgfplots 等绘图包；mitex 对冷门命令覆盖有限，遇不支持语法返回 convert 错
+  误并保帧。
+- Typst 只收集公式之前的顶层 #let / #import，不收集 #set / #show 规则，也不
+  联网下载包（@preview 导入仅从本地包缓存只读解析）。
+- 光标标记通过注入零宽盒实现，在少数位置可能影响数学原子类别间距（例如行首
+  '-b' 前插入光标盒会使 '-' 由一元变二元）。
+- 不提供 Windows 预编译产物；Windows 上仅尝试源码构建，不保证可用。
+- 在无连接终端的 headless 会话中，CSI 16 t 测量不会有响应，涉及渲染的自动化
+ 测试会停在 cell 测量阶段；这类环境不是使用目标。
+
+ vim:tw=78:ts=8:ft=help:norl:

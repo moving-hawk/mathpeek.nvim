@@ -1,0 +1,52 @@
+# ---------------------------------------------------------------------------
+# Rust daemon build artifacts
+# ---------------------------------------------------------------------------
+/daemon/target/
+
+# ---------------------------------------------------------------------------
+# Locally downloaded / built daemon binary
+# `:MathpeekInstall` may drop a prebuilt binary into <plugin>/bin/
+# ---------------------------------------------------------------------------
+/bin/
+
+# ---------------------------------------------------------------------------
+# Neovim runtime artifacts
+# Tests and manual runs write nvim.log here unless NVIM_LOG_FILE is set.
+# ---------------------------------------------------------------------------
+/nvim.log
+*.log
+
+# Scratch directories created by tests under the repository root
+.tmp-test-*/
+
+# ---------------------------------------------------------------------------
+# Editor / tooling temporaries
+# ---------------------------------------------------------------------------
+*.swp
+*.swo
+*.swx
+*.swn
+.*.sw?
+*~
+Session.vim
+Sessionx.vim
+
+# Editor project settings
+.idea/
+.vscode/
+*.sublime-workspace
+
+# Lua tooling caches
+.luacheckcache
+
+# ---------------------------------------------------------------------------
+# OS metadata
+# ---------------------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
