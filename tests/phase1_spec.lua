@@ -1292,6 +1292,199 @@ test('window.compute_layout degrades to borderless for formula positions on flat
   assert_eq(layout.img.row, layout.win_row + 1)
 end)
 
+test("window.border_offsets treats border='' as no border and never shifts img coords", function()
+  local offsets = window.border_offsets('')
+  assert_eq(offsets.top, 0, 'empty border top offset')
+  assert_eq(offsets.right, 0, 'empty border right offset')
+  assert_eq(offsets.bottom, 0, 'empty border bottom offset')
+  assert_eq(offsets.left, 0, 'empty border left offset')
+
+  local layout = window.compute_layout({
+    width = 10,
+    height = 2,
+    border = '',
+    position = 'formula-above',
+    cursor_row = 8,
+    cursor_col = 5,
+    anchor_top = 8,
+    anchor_bottom = 8,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_true(layout ~= nil)
+  assert_eq(layout.offsets.top, 0)
+  assert_eq(layout.offsets.left, 0)
+  assert_eq(layout.img.row, layout.win_row + 1, 'empty border image row has no +1 border shift')
+  assert_eq(layout.img.col, layout.win_col + 1, 'empty border image col has no +1 border shift')
+
+  window.close()
+  local geom = window.open_or_update({
+    width = 10,
+    height = 2,
+    border = '',
+    position = 'formula-above',
+    cursor_row = 8,
+    cursor_col = 5,
+    anchor_top = 8,
+    anchor_bottom = 8,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_true(geom ~= nil)
+  assert_eq(geom.layout.border, '', 'empty border passes through to nvim_open_win')
+  assert_eq(geom.row, geom.layout.win_row + 1, 'img row matches win.row + 1')
+  assert_eq(geom.col, geom.layout.win_col + 1, 'img col matches win.col + 1')
+  local cfg = vim.api.nvim_win_get_config(geom.winid)
+  assert_eq(cfg.border, 'none', 'nvim_open_win renders an empty border as none')
+  window.close()
+end)
+
+test('window.compute_layout applies align=center/right within the editing window', function()
+  local function make(align, overrides)
+    return window.compute_layout(vim.tbl_extend('force', {
+      width = 20,
+      height = 2,
+      border = 'none',
+      position = 'formula-above',
+      align = align,
+      cursor_row = 10,
+      cursor_col = 2,
+      anchor_top = 10,
+      anchor_bottom = 10,
+      screen_lines = 24,
+      screen_cols = 80,
+      win_col_start = 0,
+      win_width = 80,
+    }, overrides or {}))
+  end
+
+  local center = make('center')
+  assert_eq(center.win_col, 30, 'center: (80 - 20) / 2')
+  local right = make('right')
+  assert_eq(right.win_col, 60, 'right: 80 - 20')
+
+  -- cursor modes share the same horizontal alignment
+  local cursor_center = make('center', { position = 'cursor-below' })
+  assert_eq(cursor_center.win_col, 30)
+  local cursor_right = make('right', { position = 'cursor-below' })
+  assert_eq(cursor_right.win_col, 60)
+
+  -- left keeps the existing anchor column (formula start / cursor)
+  local left = make('left')
+  assert_eq(left.win_col, 1, 'left keeps the formula start column')
+
+  -- corners have explicit horizontal edges and ignore align
+  local corner = make('center', { position = 'top-right' })
+  assert_eq(corner.win_col, 60, 'top-right ignores align')
+
+  -- alignment is relative to the editing window, clamped to the editor screen
+  local split_center = make('center', { win_col_start = 40, win_width = 40 })
+  assert_eq(split_center.win_col, 50, 'centered in the right split (40 + (40 - 20) / 2)')
+  local split_right = make('right', { win_col_start = 40, win_width = 40 })
+  assert_eq(split_right.win_col, 60, 'flush with the right edge of the split')
+  local clamped = make('right', { win_col_start = 60, win_width = 30 })
+  assert_eq(clamped.win_col, 60, 'clamped to screen_cols - outer_w')
+  local clamped_center = make('center', { win_col_start = 60, win_width = 30 })
+  assert_eq(clamped_center.win_col, 60, 'center also clamps to screen_cols - outer_w')
+end)
+
+test('window.open_or_update derives split window geometry for align', function()
+  window.close()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local lines = {}
+  for i = 1, 20 do
+    lines[i] = 'align filler ' .. i
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_win_set_buf(0, buf)
+
+  local screen_cols = math.max(1, vim.o.columns or 80)
+  local screen_lines = math.max(1, (vim.o.lines or 24) - (vim.o.cmdheight or 1))
+
+  local function expected_col(win, align, outer_w)
+    local pos = vim.api.nvim_win_get_position(win)
+    local win_col_start = math.max(0, math.floor(pos[2]))
+    local win_width = math.max(1, vim.api.nvim_win_get_width(win))
+    local value
+    if align == 'center' then
+      value = win_col_start + math.floor((win_width - outer_w) / 2)
+    else
+      value = win_col_start + win_width - outer_w
+    end
+    return math.max(0, math.min(math.max(0, screen_cols - outer_w), value))
+  end
+
+  local function check(win, align)
+    local geom = window.open_or_update({
+      width = 10,
+      height = 2,
+      border = 'none',
+      position = 'formula-below',
+      align = align,
+      cursor_row = 3,
+      cursor_col = 1,
+      screen_lines = screen_lines,
+      screen_cols = screen_cols,
+      win = win,
+    })
+    assert_true(geom ~= nil, 'float opened for align=' .. align)
+    local outer_w = geom.layout.outer_width
+    assert_eq(geom.layout.win_col, expected_col(win, align, outer_w), 'win_col for align=' .. align)
+    assert_eq(geom.col, geom.layout.win_col + 1, 'img col derived from win_col')
+    local cfg = vim.api.nvim_win_get_config(geom.winid)
+    assert_eq(cfg.col, geom.layout.win_col, 'float config col matches layout')
+  end
+
+  -- Single window: center and right are relative to the whole editing window.
+  local ok, err = pcall(function()
+    check(0, 'center')
+    check(0, 'right')
+
+    -- Vertical split: the right window's own screen column and width drive align.
+    vim.cmd('vsplit')
+    local left_win = vim.api.nvim_get_current_win()
+    local right_win = nil
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      if w ~= left_win then
+        right_win = w
+      end
+    end
+    assert_true(right_win ~= nil, 'vsplit created a second window')
+    vim.api.nvim_win_set_width(left_win, math.max(20, math.floor(screen_cols / 2)))
+    local right_pos = vim.api.nvim_win_get_position(right_win)
+    assert_true(right_pos[2] > 0, 'right split starts to the right of the editor edge')
+    assert_true(vim.api.nvim_win_get_width(right_win) < screen_cols, 'right split is narrower than the screen')
+
+    check(right_win, 'center')
+    check(right_win, 'right')
+  end)
+
+  window.close()
+  local wins = vim.api.nvim_tabpage_list_wins(0)
+  if #wins > 1 then
+    for _, w in ipairs(wins) do
+      if vim.api.nvim_win_get_config(w).relative == '' then
+        pcall(vim.api.nvim_win_close, w, true)
+        break
+      end
+    end
+  end
+  if vim.api.nvim_buf_is_valid(buf) then
+    pcall(vim.api.nvim_buf_delete, buf, { force = true })
+  end
+  assert_true(ok, tostring(err))
+end)
+
+test('init defaults expose align and setup falls back to left for invalid values', function()
+  assert_eq(mathpeek.defaults.align, 'left', 'documented default align')
+  local center = mathpeek.setup({ align = 'center', enabled = false })
+  assert_eq(center.align, 'center', 'valid align kept')
+  assert_eq(mathpeek.get_config().align, 'center')
+  local bad = mathpeek.setup({ align = 'middle', enabled = false })
+  assert_eq(bad.align, 'left', 'invalid align falls back to the plugin default')
+  assert_eq(mathpeek.get_config().align, 'left')
+end)
+
 test('window.available_cells reports the content cells a float may use', function()
   local cols, rows = window.available_cells({
     border = 'rounded',

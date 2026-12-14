@@ -58,6 +58,7 @@ local function window_opts(opts)
   return {
     border = ctrl.config.border,
     position = ctrl.config.position,
+    align = ctrl.config.align,
     range = opts.range,
     win = opts.win,
     cursor_row = opts.cursor_row,
@@ -452,6 +453,7 @@ local function reposition_current(win, opts)
         height = ctrl.last_geom.height,
         border = ctrl.config.border,
         position = ctrl.config.position,
+        align = ctrl.config.align,
         range = range,
         error = (ctrl.state == 'Stale') and ctrl.last_error or nil,
         win = win or opts.win,
@@ -474,6 +476,7 @@ local function reposition_current(win, opts)
     window.show_error(ctrl.last_error, {
       border = ctrl.config.border,
       position = ctrl.config.position,
+      align = ctrl.config.align,
       range = range,
       win = win,
       cursor_row = opts.cursor_row,

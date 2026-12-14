@@ -117,6 +117,7 @@ daemon 二进制查找顺序 ~
       oversample = 2.0,
       max_size = { 80, 24 },
       position = 'formula-above',
+      align = 'left',
       border = 'rounded',
       cache_size = 64,
       macros = {},
@@ -168,6 +169,13 @@ daemon 二进制查找顺序 ~
 	'cursor-above' / 'cursor-below'
 	                 保留光标跟随模式（优先上 / 下，空间不足翻转）。
 	未知取值回退为 'formula-above'。
+
+'align' (string, 默认 'left')~
+	水平对齐方式：'left' / 'center' / 'right'，非法值回退为 'left'。只在
+	'formula-above' / 'formula-below' / 'cursor-above' / 'cursor-below' 模式下生
+	效，并以当前编辑窗口为参照：'left' 保持原有锚定列（公式起始列或光标列），
+	'center' 在编辑窗口内居中，'right' 贴编辑窗口右侧；后两者会 clamp 到编辑器
+	屏幕范围内。四角模式已有明确的水平边，不受 'align' 影响。
 
 'border' (string|table, 默认 'rounded')~
 	浮窗边框，取值同 |nvim_open_win()| 的 border，例如 'rounded'、

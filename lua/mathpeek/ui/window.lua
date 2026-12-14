@@ -22,11 +22,41 @@ for _, name in ipairs(M.POSITIONS) do
   POSITION_SET[name] = true
 end
 
+-- Horizontal alignment values accepted by the `align` option.
+M.ALIGNS = {
+  'left',
+  'center',
+  'right',
+}
+
+local ALIGN_SET = {}
+for _, name in ipairs(M.ALIGNS) do
+  ALIGN_SET[name] = true
+end
+
 --- Whether `value` is a supported `position` name.
 ---@param value any
 ---@return boolean
 function M.is_position(value)
   return type(value) == 'string' and POSITION_SET[value] == true
+end
+
+--- Whether `value` is a supported `align` name.
+---@param value any
+---@return boolean
+function M.is_align(value)
+  return type(value) == 'string' and ALIGN_SET[value] == true
+end
+
+--- Normalize an `align` for layout math; unknown or nil values fall back to
+--- 'left' so direct compute_layout() callers keep the historical anchor column.
+---@param value any
+---@return string
+function M.normalize_align(value)
+  if M.is_align(value) then
+    return value
+  end
+  return 'left'
 end
 
 --- Normalize a `position` for layout math; unknown or nil values fall back to
@@ -67,7 +97,9 @@ end
 ---@param border string|table|boolean|nil
 ---@return table { top: number, right: number, bottom: number, left: number }
 function M.border_offsets(border)
-  if border == nil or border == false or border == 'none' then
+  -- nvim_open_win() treats an empty-string border as 'none'; keep the offsets
+  -- identical so img coordinates never gain a phantom border shift.
+  if border == nil or border == false or border == '' or border == 'none' then
     return { top = 0, right = 0, bottom = 0, left = 0 }
   end
   if border == 'shadow' then
@@ -431,11 +463,13 @@ end
 --- cursor row. `placement` reports the side the float ended up on ('above' or
 --- 'below'); `mode` reports the requested `position`.
 ---@param params table { width, height, border?, position?, cursor_row?, cursor_col?, anchor_top?,
----  anchor_bottom?, anchor_col?, screen_lines?, screen_cols?, zindex? }
+---  anchor_bottom?, anchor_col?, screen_lines?, screen_cols?, zindex?, align?,
+---  win_col_start?, win_width? }
 ---@return table|nil layout nil when no content row fits without covering the cursor line
 function M.compute_layout(params)
   params = params or {}
   local position = M.normalize_position(params.position)
+  local align = M.normalize_align(params.align)
   local ctx = layout_context(params)
   if not ctx then
     return nil
@@ -448,6 +482,10 @@ function M.compute_layout(params)
   local cursor_row_0 = ctx.cursor_row_0
   local cursor_col_0 = ctx.cursor_col_0
   local space = ctx.space
+  -- 0-indexed screen column and width of the editing window the float anchors
+  -- to; alignment is relative to that window, clamped to the editor screen.
+  local win_col_start = math.max(0, math.floor(tonumber(params.win_col_start) or 0))
+  local win_width = math.max(1, math.floor(tonumber(params.win_width) or screen_cols))
 
   local req_w = math.max(1, math.floor(tonumber(params.width) or 1))
   local req_h = math.max(1, math.floor(tonumber(params.height) or 1))
@@ -588,9 +626,9 @@ function M.compute_layout(params)
   local content_h = math.max(1, math.min(chosen.height or req_h, screen_lines - vert_border))
   local outer_h = content_h + vert_border
 
-  -- Horizontal anchor: corners pin to an edge, formula modes follow the formula
-  -- start column (falling back to the cursor when the anchor was not usable),
-  -- cursor modes follow the cursor.
+  -- Horizontal anchor: corners pin to an edge and ignore `align`; formula and
+  -- cursor modes honour `align` within the editing window, defaulting to the
+  -- formula start column (falling back to the cursor when not usable) or cursor.
   local win_col
   if corner_horizontal then
     if corner_horizontal == 'right' then
@@ -599,9 +637,18 @@ function M.compute_layout(params)
       win_col = 0
     end
   else
-    win_col = from_anchor and ctx.anchor_col_0 or cursor_col_0
-    if win_col + outer_w > screen_cols then
-      win_col = math.max(0, screen_cols - outer_w)
+    local max_col = math.max(0, screen_cols - outer_w)
+    if align == 'center' then
+      win_col = win_col_start + math.floor((win_width - outer_w) / 2)
+      win_col = clamp(win_col, 0, max_col)
+    elseif align == 'right' then
+      win_col = win_col_start + win_width - outer_w
+      win_col = clamp(win_col, 0, max_col)
+    else
+      win_col = from_anchor and ctx.anchor_col_0 or cursor_col_0
+      if win_col + outer_w > screen_cols then
+        win_col = max_col
+      end
     end
   end
 
@@ -644,7 +691,7 @@ local function apply_win_lines(buf, lines)
 end
 
 --- Open or update the placeholder floating window for an image or error message.
----@param opts table { width, height, border?, position?, range?, error?, win?, zindex?,
+---@param opts table { width, height, border?, position?, align?, range?, error?, win?, zindex?,
 ---  cursor_row?, cursor_col?, anchor_top?, anchor_bottom?, anchor_col?, screen_lines?, screen_cols? }
 ---@return table|nil geom { winid, row, col, width, height, zindex, layout }
 function M.open_or_update(opts)
@@ -661,11 +708,26 @@ function M.open_or_update(opts)
     screen_cols = opts.screen_cols,
   })
 
+  local source_win = resolve_win(opts.win)
+  local win_col_start = 0
+  local win_width = anchor.screen_cols
+  if vim.api.nvim_win_is_valid(source_win) then
+    local ok_pos, pos = pcall(vim.api.nvim_win_get_position, source_win)
+    if ok_pos and type(pos) == 'table' and tonumber(pos[2]) then
+      win_col_start = math.max(0, math.floor(tonumber(pos[2])))
+    end
+    local ok_width, width = pcall(vim.api.nvim_win_get_width, source_win)
+    if ok_width and tonumber(width) then
+      win_width = math.max(1, math.floor(tonumber(width)))
+    end
+  end
+
   local layout = M.compute_layout({
     width = opts.width,
     height = opts.height,
     border = opts.border,
     position = opts.position,
+    align = opts.align,
     cursor_row = anchor.cursor_row,
     cursor_col = anchor.cursor_col,
     anchor_top = anchor.top,
@@ -673,6 +735,8 @@ function M.open_or_update(opts)
     anchor_col = anchor.col,
     screen_lines = anchor.screen_lines,
     screen_cols = anchor.screen_cols,
+    win_col_start = win_col_start,
+    win_width = win_width,
     zindex = opts.zindex,
   })
 
@@ -771,7 +835,7 @@ end
 
 --- Show a plain-text error float (used when the first frame fails).
 ---@param message string
----@param opts table|nil { border?, position?, range?, win?, max_width?, zindex? }
+---@param opts table|nil { border?, position?, align?, range?, win?, max_width?, zindex? }
 ---@return table|nil geom nil when the screen has no free row next to the cursor
 function M.show_error(message, opts)
   opts = opts or {}
@@ -810,6 +874,7 @@ function M.show_error(message, opts)
     height = height,
     border = border,
     position = opts.position,
+    align = opts.align,
     range = opts.range,
     error = 'mathpeek error',
     lines = lines,

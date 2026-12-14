@@ -15,6 +15,7 @@ M.defaults = {
   oversample = 2.0,
   max_size = { 80, 24 },
   position = 'formula-above',
+  align = 'left',
   border = 'rounded',
   cache_size = 64,
   macros = {},
@@ -31,13 +32,17 @@ local config = vim.deepcopy(M.defaults)
 
 --- Validate option values that must stay in a usable range.
 --- `oversample` must be a positive finite number (invalid values fall back to the
---- 2.0 default); `position` must be one of `require('mathpeek.ui.window').POSITIONS`.
+--- 2.0 default); `position` must be one of `require('mathpeek.ui.window').POSITIONS`;
+--- `align` must be one of `require('mathpeek.ui.window').ALIGNS`.
 ---@param cfg table
 ---@return table cfg
 local function sanitize(cfg)
   cfg.oversample = controller.sanitize_oversample(cfg.oversample)
   if not window.is_position(cfg.position) then
     cfg.position = M.defaults.position
+  end
+  if not window.is_align(cfg.align) then
+    cfg.align = M.defaults.align
   end
   return cfg
 end
