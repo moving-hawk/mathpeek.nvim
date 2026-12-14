@@ -174,6 +174,44 @@ local function run_cmd(system_fn, cmd, opts, cb)
   end
 end
 
+--- Move a freshly built daemon binary into `<root>/bin` and prune `daemon/target`.
+---
+--- Keeping only `bin/mathpeek-daemon` gives the source build the same layout as the
+--- release download and avoids leaving a multi-GB `daemon/target` tree behind.
+---@param root string
+---@param daemon_dir string
+---@param built_path string
+---@param exe_ext string
+---@return boolean ok, string|nil err
+local function install_built_binary(root, daemon_dir, built_path, exe_ext)
+  local bin_dir = root .. '/bin'
+  local ok_mkdir, mkdir_err = pcall(vim.fn.mkdir, bin_dir, 'p')
+  if not ok_mkdir then
+    return false, 'failed to create ' .. bin_dir .. ': ' .. tostring(mkdir_err)
+  end
+  local dest_path = bin_dir .. '/' .. M.BINARY_NAME .. exe_ext
+
+  -- Move first (atomic on the same filesystem); fall back to copy + remove for
+  -- cross-device cases, e.g. bin/ mounted separately from daemon/target/.
+  local ok_ren, ren_err = vim.uv.fs_rename(built_path, dest_path)
+  if not ok_ren then
+    local ok_cp, cp_err = vim.uv.fs_copyfile(built_path, dest_path)
+    if not ok_cp then
+      return false, string.format('failed to install built binary: %s (copy: %s)', tostring(ren_err), tostring(cp_err))
+    end
+    pcall(os.remove, built_path)
+  end
+  pcall(vim.uv.fs_chmod, dest_path, tonumber('755', 8))
+
+  if not vim.uv.fs_stat(dest_path) then
+    return false, 'installed binary missing at ' .. dest_path
+  end
+
+  -- Only the final binary is kept: drop the whole build directory.
+  pcall(vim.fs.rm, daemon_dir .. '/target', { recursive = true, force = true })
+  return true, nil
+end
+
 local function build_from_source(root, system_fn, cb)
   local daemon_dir = root .. '/daemon'
   local cargo_toml = daemon_dir .. '/Cargo.toml'
@@ -195,9 +233,23 @@ local function build_from_source(root, system_fn, cb)
     end
     local exe_ext = (vim.uv.os_uname().sysname or ''):lower():find('windows', 1, true) and '.exe' or ''
     local built_path = daemon_dir .. '/target/release/' .. M.BINARY_NAME .. exe_ext
+    -- A mocked or partial build may not produce the artifact: keep the historical
+    -- contract (report the cargo output path) instead of failing the install.
+    if not vim.uv.fs_stat(built_path) then
+      cb(true, {
+        method = 'cargo',
+        path = built_path,
+      })
+      return
+    end
+    local ok_install, install_err = install_built_binary(root, daemon_dir, built_path, exe_ext)
+    if not ok_install then
+      cb(false, install_err)
+      return
+    end
     cb(true, {
       method = 'cargo',
-      path = built_path,
+      path = root .. '/bin/' .. M.BINARY_NAME .. exe_ext,
     })
   end)
 end

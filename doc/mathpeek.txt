@@ -17,6 +17,8 @@ mitex 与 typst），不依赖 TeXLive、Node、ImageMagick 或 Typst CLI。
 - 任何失败（编译错误、RPC 超时、daemon 崩溃）都保留上一帧有效图像，浮窗边框转
   为 DiagnosticWarn 并在 footer 显示错误，不会闪烁清屏。
 - 常驻 daemon 消除冷启动；单飞合并请求、LRU 缓存与防抖避免重复渲染。
+- 默认按 2 倍 cell 像素超采样光栅化，再由终端缩放回显示 cell，字形边缘有真正
+  的抗锯齿；浮窗默认锚定公式块上方而不压正文，且任何模式都不会覆盖光标行。
 - 不定义任何默认按键映射。
 
 ==============================================================================
@@ -112,7 +114,9 @@ daemon 二进制查找顺序 ~
       modes = { 'n', 'i' },
       debounce_ms = 40,
       scale = 1.0,
+      oversample = 2.0,
       max_size = { 80, 24 },
+      position = 'formula-above',
       border = 'rounded',
       cache_size = 64,
       macros = {},
@@ -143,8 +147,27 @@ daemon 二进制查找顺序 ~
 'scale' (number, 默认 1.0)~
 	渲染缩放，1em 约等于 'scale' × 终端 cell 高度。
 
+'oversample' (number, 默认 2.0)~
+	超采样倍率。渲染时按 'oversample' × 终端 cell 像素光栅化（等价地把
+	px_per_pt 放大相同倍数），再把得到的 PNG 换算回显示 cell，由终端缩放到该
+	cell 区域内，从而得到真正的抗锯齿边缘；取 1.0 关闭超采样。必须为正数，非法
+	值（0、负数、非数字、无穷、NaN）回退为 2.0。
+
 'max_size' (number[2], 默认 { 80, 24 })~
-	预览最大尺寸，单位为 cell（列、行）。超限时 daemon 等比缩小。
+	预览最大尺寸，单位为 cell（列、行）。实际像素预算还会与当前浮窗可用空间
+	取最小值，超限时 daemon 等比缩小，避免浮窗裁剪带来的二次压缩。
+
+'position' (string, 默认 'formula-above')~
+	浮窗定位模式。任何模式下浮窗（含边框）都不会覆盖光标所在行。
+	'formula-above'  锚定公式块起止行上方 + 公式起始列；上方放不下则尝试公式
+	                 下方；仍放不下则回退为仅避让光标行（先上后下）。
+	'formula-below'  优先公式块下方 → 公式块上方 → 回退光标行。
+	'top-right' / 'bottom-right' / 'top-left' / 'bottom-left'
+	                 固定贴编辑器四角；若会覆盖光标行则自动上下翻转到对侧，
+	                 仍不行则避让光标行。
+	'cursor-above' / 'cursor-below'
+	                 保留光标跟随模式（优先上 / 下，空间不足翻转）。
+	未知取值回退为 'formula-above'。
 
 'border' (string|table, 默认 'rounded')~
 	浮窗边框，取值同 |nvim_open_win()| 的 border，例如 'rounded'、
@@ -239,8 +262,10 @@ daemon 二进制查找顺序 ~
 	手动渲染单条公式。opts 可含 lang（'latex' 或 'typst'）、display、
 	preamble、root、win 与 on_done(ok, res)。成功时 on_done(true, res)，
 	res 含 img_id、winid、width_px、height_px、width_cells、
-	height_cells；失败时 on_done(false, err)，err.kind 为 convert /
-	compile / import / timeout / protocol / ui 之一。
+	height_cells（px 为超采样后的像素，cells 为实际占用的终端 cell 数）；
+	失败时 on_done(false, err)，err.kind 为 convert / compile / import /
+	timeout / protocol / ui 之一；请求被更新的渲染或 hide() 取代时回调仍
+	会被调用，此时 err.kind 为 superseded。
 
 'require("mathpeek").hide()'~
 	隐藏浮窗并释放当前图像。
@@ -255,8 +280,9 @@ daemon 二进制查找顺序 ~
 - Neovim 版本是否满足 >= 0.13；
 - 'vim.ui.img' 是否可用（不可用通常意味着终端不支持 Kitty 图形协议，或当前会
   话没有图形终端）；
-- 'vim.tty.request' 是否可用，以及当前 cell 像素尺寸（测量失败时回退
-  'default_cell_px'）；
+- 'vim.tty.request' 是否可用，以及当前 cell 像素尺寸；并明确区分「已通过
+  CSI 16 t 测得真实 cell_px」与「尚未测量（当前显示 'default_cell_px' 回退
+  值，会在首次渲染时自动测量）」；
 - markdown_inline / latex / typst Treesitter parser 是否安装（可选）；
 - daemon 二进制路径与 hello 握手结果（协议号、版本号）；
 - texlab 是否存在或已附着（可选增强）；
@@ -296,6 +322,8 @@ protocol mismatch~
   '-b' 前插入光标盒会使 '-' 由一元变二元）。
 - 不提供 Windows 预编译产物；Windows 上仅尝试源码构建，不保证可用。
 - 在无连接终端的 headless 会话中，CSI 16 t 测量不会有响应，涉及渲染的自动化
- 测试会停在 cell 测量阶段；这类环境不是使用目标。
+  测试会停在 cell 测量阶段；这类环境不是使用目标。
+- 'oversample' 只提升像素密度，不改变显示尺寸；终端若忽略 Kitty 图形的缩放
+  能力，图像仍按给定 cell 区域显示，效果等价于 'oversample' = 1.0。
 
  vim:tw=78:ts=8:ft=help:norl:

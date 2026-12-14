@@ -141,6 +141,18 @@ function M.check(opts)
   end
   local cell_px = measure.get_cell_px(cfg.default_cell_px)
   health.info(string.format('Current cell pixel size: %dx%d px', cell_px[1], cell_px[2]))
+  if measure.is_measured() then
+    health.ok('Cell pixel size measured from the terminal (CSI 16 t)')
+  else
+    health.warn(
+      string.format(
+        'Cell pixel size not measured yet: showing the default_cell_px fallback %dx%d px',
+        cell_px[1],
+        cell_px[2]
+      ),
+      'CSI 16 t measurement runs automatically on the first render; override default_cell_px if the fallback is wrong'
+    )
+  end
 
   -- 4. Treesitter parsers
   local parsers = {

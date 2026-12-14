@@ -4,6 +4,53 @@ local M = {}
 local winid = nil
 local bufnr = nil
 
+-- Placement modes accepted by the `position` option. 'cursor-below' is the
+-- legacy cursor-following behaviour and the implicit fallback for unknown values.
+M.POSITIONS = {
+  'formula-above',
+  'formula-below',
+  'top-right',
+  'bottom-right',
+  'top-left',
+  'bottom-left',
+  'cursor-above',
+  'cursor-below',
+}
+
+local POSITION_SET = {}
+for _, name in ipairs(M.POSITIONS) do
+  POSITION_SET[name] = true
+end
+
+--- Whether `value` is a supported `position` name.
+---@param value any
+---@return boolean
+function M.is_position(value)
+  return type(value) == 'string' and POSITION_SET[value] == true
+end
+
+--- Normalize a `position` for layout math; unknown or nil values fall back to
+--- cursor-following 'cursor-below' so direct compute_layout() callers keep the
+--- historical placement.
+---@param value any
+---@return string
+function M.normalize_position(value)
+  if M.is_position(value) then
+    return value
+  end
+  return 'cursor-below'
+end
+
+local function clamp(value, lo, hi)
+  if value < lo then
+    return lo
+  end
+  if value > hi then
+    return hi
+  end
+  return value
+end
+
 local function ensure_buf()
   if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     return bufnr
@@ -68,76 +115,497 @@ local function truncate_footer(msg, max_width)
   return single:sub(1, limit - 1) .. '…'
 end
 
---- Pure geometry calculation for float placement and 1-indexed image coordinates.
---- Guarantees the floating window (including its border) NEVER overlaps cursor_row.
----@param params table { width, height, border, cursor_row, cursor_col, screen_lines, screen_cols, zindex? }
----@return table|nil layout nil when no content row fits without covering the cursor line
-function M.compute_layout(params)
+--- Usable editor screen size in cells (command line excluded).
+---@return integer lines, integer cols
+local function usable_screen()
+  local lines = math.max(1, (vim.o.lines or 24) - (vim.o.cmdheight or 1))
+  local cols = math.max(1, vim.o.columns or 80)
+  return lines, cols
+end
+
+local function resolve_win(target_win)
+  if target_win and vim.api.nvim_win_is_valid(target_win) then
+    return target_win
+  end
+  return vim.api.nvim_get_current_win()
+end
+
+local function get_cursor_screenpos(target_win)
+  local win = resolve_win(target_win)
+  local pos = vim.api.nvim_win_get_cursor(win)
+  local sp = vim.fn.screenpos(win, pos[1], pos[2] + 1)
+  local row = (type(sp) == 'table' and sp.row and sp.row > 0) and sp.row or 1
+  local col = (type(sp) == 'table' and sp.col and sp.col > 0) and sp.col or 1
+  return row, col
+end
+
+--- First and last buffer line currently visible in `target_win`.
+---@param target_win number|nil
+---@return integer|nil w0, integer|nil wlast
+local function window_line_bounds(target_win)
+  local win = resolve_win(target_win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return nil, nil
+  end
+  local ok, res = pcall(vim.api.nvim_win_call, win, function()
+    return { vim.fn.line('w0'), vim.fn.line('w$') }
+  end)
+  if not ok or type(res) ~= 'table' then
+    return nil, nil
+  end
+  return tonumber(res[1]), tonumber(res[2])
+end
+
+--- First and last 1-indexed screen row covered by `target_win`.
+--- Split windows share the editor screen, so an anchor scrolled out of a split
+--- must clamp to that window's own edges instead of the editor's top/bottom.
+---@param target_win number|nil
+---@param screen_lines integer
+---@return integer|nil top, integer|nil bottom
+local function window_screen_bounds(target_win, screen_lines)
+  local win = resolve_win(target_win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return nil, nil
+  end
+  local ok_pos, pos = pcall(vim.api.nvim_win_get_position, win)
+  if not ok_pos or type(pos) ~= 'table' then
+    return nil, nil
+  end
+  local top_0 = math.floor(tonumber(pos[1]) or 0)
+  local ok_h, height = pcall(vim.api.nvim_win_get_height, win)
+  if not ok_h or type(height) ~= 'number' then
+    height = 1
+  end
+  height = math.max(1, math.floor(height))
+  -- pos[1] is 0-indexed: the window's first row is pos[1] + 1, its last is
+  -- pos[1] + height (statusline excluded).
+  return clamp(top_0 + 1, 1, screen_lines), clamp(top_0 + height, 1, screen_lines)
+end
+
+--- Buffer displayed in `target_win` (nil when the window is invalid).
+---@param target_win number|nil
+---@return number|nil bufnr
+local function window_buf(target_win)
+  local win = resolve_win(target_win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return nil
+  end
+  return vim.api.nvim_win_get_buf(win)
+end
+
+--- Convert a 1-indexed buffer line into a 1-indexed screen row.
+--- Lines scrolled partly out of the window make `screenpos()` return row 0; such
+--- lines are clamped to the split window edge they lie beyond instead of being lost.
+---@param target_win number|nil
+---@param line integer 1-indexed buffer line
+---@param screen_lines integer
+---@param col integer|nil 1-indexed byte column to resolve (default 1); with 'wrap'
+---  a later column reports the last visual row the line occupies
+---@return integer|nil
+local function line_to_screen_row(target_win, line, screen_lines, col)
+  local win = resolve_win(target_win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return nil
+  end
+  local want_col = math.max(1, math.floor(tonumber(col) or 1))
+  local ok, sp = pcall(vim.fn.screenpos, win, line, want_col)
+  local row = (ok and type(sp) == 'table' and tonumber(sp.row)) or 0
+  if row and row > 0 then
+    return clamp(row, 1, screen_lines)
+  end
+
+  -- A long line in a narrow window with 'nowrap' clips the requested column:
+  -- fall back to the first column so the row is not lost.
+  if want_col > 1 then
+    local ok1, sp1 = pcall(vim.fn.screenpos, win, line, 1)
+    local row1 = (ok1 and type(sp1) == 'table' and tonumber(sp1.row)) or 0
+    if row1 and row1 > 0 then
+      return clamp(row1, 1, screen_lines)
+    end
+  end
+
+  local w0, wlast = window_line_bounds(win)
+  local win_top, win_bottom = window_screen_bounds(win, screen_lines)
+  if w0 and line < w0 then
+    return win_top or 1
+  end
+  if wlast and line > wlast then
+    return win_bottom or screen_lines
+  end
+  return nil
+end
+
+--- Convert a 1-indexed buffer line + 0-based byte column into a 1-indexed screen column.
+---@param target_win number|nil
+---@param line integer
+---@param col integer 1-indexed byte column
+---@param screen_cols integer
+---@return integer|nil
+local function line_to_screen_col(target_win, line, col, screen_cols)
+  local win = resolve_win(target_win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return nil
+  end
+  local ok, sp = pcall(vim.fn.screenpos, win, line, math.max(1, col))
+  local scol = (ok and type(sp) == 'table' and tonumber(sp.col)) or 0
+  if scol and scol > 0 then
+    return clamp(scol, 1, screen_cols)
+  end
+  return nil
+end
+
+--- Resolve the 1-indexed screen geometry the float is anchored to.
+---
+--- `range` is the formula's 0-indexed `{ sr, sc, er, ec }` range. The returned
+--- band always contains the cursor row, so anchoring "above" or "below" the
+--- formula block can never cover the cursor line (Hard Constraint #4).
+---@param opts table|nil { win?, range?, cursor_row?, cursor_col?, anchor_top?, anchor_bottom?,
+---  anchor_col?, screen_lines?, screen_cols? }
+---@return table anchor { top, bottom, col, cursor_row, cursor_col, screen_lines, screen_cols }
+function M.resolve_anchor(opts)
+  opts = opts or {}
+  local screen_lines, screen_cols = usable_screen()
+  local opt_lines = tonumber(opts.screen_lines)
+  local opt_cols = tonumber(opts.screen_cols)
+  if opt_lines then
+    screen_lines = math.max(1, math.floor(opt_lines))
+  end
+  if opt_cols then
+    screen_cols = math.max(1, math.floor(opt_cols))
+  end
+
+  local cursor_row, cursor_col = opts.cursor_row, opts.cursor_col
+  if not cursor_row or not cursor_col then
+    cursor_row, cursor_col = get_cursor_screenpos(opts.win)
+  end
+  cursor_row = clamp(math.floor(tonumber(cursor_row) or 1), 1, screen_lines)
+  cursor_col = clamp(math.floor(tonumber(cursor_col) or 1), 1, screen_cols)
+
+  local top, bottom, col
+  local range = opts.range
+  if type(range) == 'table' and tonumber(range[1]) and tonumber(range[3]) then
+    local sr = math.max(0, math.floor(tonumber(range[1])))
+    local er = math.max(sr, math.floor(tonumber(range[3])))
+    top = line_to_screen_row(opts.win, sr + 1, screen_lines)
+    -- Resolve the block's end from its last column: with 'wrap' one buffer line
+    -- spans several screen rows and the formula tail lives on the last segment.
+    local end_col = 1
+    if tonumber(range[4]) then
+      local line_len = 0
+      local src_buf = window_buf(opts.win)
+      if src_buf and vim.api.nvim_buf_is_valid(src_buf) then
+        local text = vim.api.nvim_buf_get_lines(src_buf, er, er + 1, false)[1]
+        line_len = (type(text) == 'string') and #text or 0
+      end
+      end_col = clamp(math.floor(tonumber(range[4])) + 1, 1, math.max(1, line_len))
+    end
+    bottom = line_to_screen_row(opts.win, er + 1, screen_lines, end_col)
+    col = line_to_screen_col(opts.win, sr + 1, (tonumber(range[2]) or 0) + 1, screen_cols)
+  end
+
+  -- Explicit overrides (used by tests and by callers that already resolved the
+  -- anchor themselves) win over the range-derived values.
+  if tonumber(opts.anchor_top) then
+    top = math.floor(tonumber(opts.anchor_top))
+  end
+  if tonumber(opts.anchor_bottom) then
+    bottom = math.floor(tonumber(opts.anchor_bottom))
+  end
+  if tonumber(opts.anchor_col) then
+    col = math.floor(tonumber(opts.anchor_col))
+  end
+
+  if top and bottom and top > bottom then
+    top, bottom = bottom, top
+  end
+  -- The anchor band must always cover the cursor row: the float may never hide it.
+  top = math.min(top or cursor_row, cursor_row)
+  bottom = math.max(bottom or cursor_row, cursor_row)
+
+  return {
+    top = clamp(top, 1, screen_lines),
+    bottom = clamp(bottom, 1, screen_lines),
+    col = clamp(col or cursor_col, 1, screen_cols),
+    cursor_row = cursor_row,
+    cursor_col = cursor_col,
+    screen_lines = screen_lines,
+    screen_cols = screen_cols,
+  }
+end
+
+--- Shared geometry context for placement and space accounting.
+---
+--- `screen_lines`/`screen_cols`/`screen_*` below are 1-indexed where noted and
+--- 0-indexed (`*_0`) when they describe float rows/columns.
+---@param params table
+---@return table|nil ctx nil when not even one content row is available
+local function layout_context(params)
   local border = normalize_border(params.border)
   local offsets = M.border_offsets(border)
 
   local screen_lines = math.max(1, tonumber(params.screen_lines) or 24)
   local screen_cols = math.max(1, tonumber(params.screen_cols) or 80)
 
-  -- cursor_row / cursor_col are 1-indexed screen coordinates; convert to 0-indexed
-  local cursor_row_0 = math.max(0, math.min(screen_lines - 1, (tonumber(params.cursor_row) or 1) - 1))
-  local cursor_col_0 = math.max(0, math.min(screen_cols - 1, (tonumber(params.cursor_col) or 1) - 1))
+  local cursor_row_0 = clamp(math.floor(tonumber(params.cursor_row) or 1) - 1, 0, screen_lines - 1)
+  local cursor_col_0 = clamp(math.floor(tonumber(params.cursor_col) or 1) - 1, 0, screen_cols - 1)
+
+  local anchor_top_0 = clamp(math.floor(tonumber(params.anchor_top) or cursor_row_0 + 1) - 1, 0, screen_lines - 1)
+  local anchor_bottom_0 = clamp(math.floor(tonumber(params.anchor_bottom) or cursor_row_0 + 1) - 1, 0, screen_lines - 1)
+  if anchor_top_0 > anchor_bottom_0 then
+    anchor_top_0, anchor_bottom_0 = anchor_bottom_0, anchor_top_0
+  end
+  anchor_top_0 = math.min(anchor_top_0, cursor_row_0)
+  anchor_bottom_0 = math.max(anchor_bottom_0, cursor_row_0)
+  local anchor_col_0 = clamp(math.floor(tonumber(params.anchor_col) or cursor_col_0 + 1) - 1, 0, screen_cols - 1)
+
+  local space = {
+    above_cursor = cursor_row_0,
+    below_cursor = screen_lines - (cursor_row_0 + 1),
+    above_anchor = anchor_top_0,
+    below_anchor = screen_lines - (anchor_bottom_0 + 1),
+  }
+  local max_space = math.max(space.above_anchor, space.below_anchor, space.above_cursor, space.below_cursor)
+
+  -- Extremely flat splits: a border would consume the last usable row. Degrade
+  -- to a borderless float so the preview still fits without covering the cursor.
+  if max_space < 1 + offsets.top + offsets.bottom then
+    border = 'none'
+    offsets = { top = 0, right = 0, bottom = 0, left = 0 }
+  end
+
+  -- Still not a single content row anywhere: refuse to open at all.
+  if max_space < 1 then
+    return nil
+  end
+
+  return {
+    border = border,
+    offsets = offsets,
+    screen_lines = screen_lines,
+    screen_cols = screen_cols,
+    cursor_row_0 = cursor_row_0,
+    cursor_col_0 = cursor_col_0,
+    anchor_top_0 = anchor_top_0,
+    anchor_bottom_0 = anchor_bottom_0,
+    anchor_col_0 = anchor_col_0,
+    space = space,
+    max_space = max_space,
+    horiz_border = offsets.left + offsets.right,
+    vert_border = offsets.top + offsets.bottom,
+  }
+end
+
+--- Maximum number of content cells the float may occupy for the given position.
+---
+--- The render is sized against this so a cramped split produces a smaller image
+--- instead of a float that has to clip (and therefore re-compress) it.
+---@param opts table|nil { position?, border?, win?, range?, cursor_row?, cursor_col?, screen_lines?, screen_cols? }
+---@return integer cols, integer rows available content columns and rows (>= 1)
+function M.available_cells(opts)
+  opts = opts or {}
+  local anchor = M.resolve_anchor(opts)
+  local ctx = layout_context({
+    border = opts.border,
+    cursor_row = anchor.cursor_row,
+    cursor_col = anchor.cursor_col,
+    anchor_top = anchor.top,
+    anchor_bottom = anchor.bottom,
+    anchor_col = anchor.col,
+    screen_lines = anchor.screen_lines,
+    screen_cols = anchor.screen_cols,
+  })
+  if not ctx then
+    return 1, 1
+  end
+  -- Every mode can reach both sides of the cursor row (anchor modes fall back to
+  -- cursor-only avoidance, corner modes flip vertically), so the reachable space
+  -- is the best side. `position` only decides where the float lands.
+  local rows = math.max(1, ctx.max_space - ctx.vert_border)
+  local cols = math.max(1, ctx.screen_cols - ctx.horiz_border)
+  return cols, rows
+end
+
+--- Pure geometry calculation for float placement and 1-indexed image coordinates.
+---
+--- Guarantees the floating window (including its border) NEVER overlaps the
+--- cursor row. `placement` reports the side the float ended up on ('above' or
+--- 'below'); `mode` reports the requested `position`.
+---@param params table { width, height, border?, position?, cursor_row?, cursor_col?, anchor_top?,
+---  anchor_bottom?, anchor_col?, screen_lines?, screen_cols?, zindex? }
+---@return table|nil layout nil when no content row fits without covering the cursor line
+function M.compute_layout(params)
+  params = params or {}
+  local position = M.normalize_position(params.position)
+  local ctx = layout_context(params)
+  if not ctx then
+    return nil
+  end
+
+  local offsets = ctx.offsets
+  local vert_border = ctx.vert_border
+  local screen_lines = ctx.screen_lines
+  local screen_cols = ctx.screen_cols
+  local cursor_row_0 = ctx.cursor_row_0
+  local cursor_col_0 = ctx.cursor_col_0
+  local space = ctx.space
 
   local req_w = math.max(1, math.floor(tonumber(params.width) or 1))
   local req_h = math.max(1, math.floor(tonumber(params.height) or 1))
 
-  local horiz_border = offsets.left + offsets.right
-  local vert_border = offsets.top + offsets.bottom
+  local full_outer_h = req_h + vert_border
 
-  local space_below = math.max(0, screen_lines - (cursor_row_0 + 1))
-  local space_above = math.max(0, cursor_row_0)
-
-  -- Extremely flat splits: a border would consume the last usable row. Degrade
-  -- to a borderless float so the preview still fits without covering the cursor.
-  if math.max(space_below, space_above) < 1 + vert_border then
-    border = 'none'
-    offsets = { top = 0, right = 0, bottom = 0, left = 0 }
-    horiz_border = 0
-    vert_border = 0
+  -- Full-size placement with the float's bottom edge just above `bottom_0`.
+  local function place_above(budget, bottom_0)
+    if budget < full_outer_h then
+      return nil
+    end
+    return { row = bottom_0 - full_outer_h }
   end
 
-  -- Still not a single content row above or below: refuse to open at all.
-  if math.max(space_below, space_above) < 1 then
+  -- Full-size placement with the float's top edge just below `top_0`.
+  local function place_below(budget, top_0)
+    if budget < full_outer_h then
+      return nil
+    end
+    return { row = top_0 + 1 }
+  end
+
+  -- Shrunk placement that still honours the cursor-row exclusion.
+  local function clamp_above(budget, bottom_0)
+    if budget < 1 + vert_border then
+      return nil
+    end
+    local h = math.min(req_h, budget - vert_border)
+    return { row = bottom_0 - (h + vert_border), height = h }
+  end
+
+  local function clamp_below(budget, top_0)
+    if budget < 1 + vert_border then
+      return nil
+    end
+    local h = math.min(req_h, budget - vert_border)
+    return { row = top_0 + 1, height = h }
+  end
+
+  -- Last resort for every mode: only avoid the cursor row, preferring `first_side`.
+  local function cursor_pick(first_side)
+    local second_side = (first_side == 'below') and 'above' or 'below'
+    local function full(side)
+      if side == 'above' then
+        return place_above(space.above_cursor, cursor_row_0)
+      end
+      return place_below(space.below_cursor, cursor_row_0)
+    end
+    local function clamped(side)
+      if side == 'above' then
+        return clamp_above(space.above_cursor, cursor_row_0)
+      end
+      return clamp_below(space.below_cursor, cursor_row_0)
+    end
+
+    local fit = full(first_side)
+    if fit then
+      return fit, first_side
+    end
+    fit = full(second_side)
+    if fit then
+      return fit, second_side
+    end
+    local first_budget = (first_side == 'above') and space.above_cursor or space.below_cursor
+    local second_budget = (second_side == 'above') and space.above_cursor or space.below_cursor
+    local roomier = (first_budget >= second_budget) and first_side or second_side
+    fit = clamped(roomier)
+    if fit then
+      return fit, roomier
+    end
+    fit = clamped(second_side)
+    if fit then
+      return fit, second_side
+    end
+    return nil, nil
+  end
+
+  local chosen, side, from_anchor, corner_horizontal = nil, nil, false, nil
+
+  if position == 'formula-above' or position == 'formula-below' then
+    local first = (position == 'formula-above') and 'above' or 'below'
+    local second = (first == 'above') and 'below' or 'above'
+    for _, candidate in ipairs({ first, second }) do
+      local fit
+      if candidate == 'above' then
+        fit = place_above(space.above_anchor, ctx.anchor_top_0)
+      else
+        fit = place_below(space.below_anchor, ctx.anchor_bottom_0)
+      end
+      if fit then
+        chosen, side, from_anchor = fit, candidate, true
+        break
+      end
+    end
+    if not chosen then
+      chosen, side = cursor_pick(first)
+    end
+  elseif position == 'cursor-above' or position == 'cursor-below' then
+    chosen, side = cursor_pick(position == 'cursor-above' and 'above' or 'below')
+  else
+    local vertical = position:match('^(%a+)%-')
+    local horizontal = position:match('%-(%a+)$')
+    local is_top = vertical == 'top'
+    corner_horizontal = horizontal
+
+    -- A corner float must also stay on screen, so cap its height first.
+    local corner_h = math.min(req_h, math.max(1, screen_lines - vert_border))
+    local corner_outer_h = corner_h + vert_border
+    local function corner_row(at_top)
+      if at_top then
+        return 0
+      end
+      return math.max(0, screen_lines - corner_outer_h)
+    end
+    local function covers_cursor(row)
+      return row <= cursor_row_0 and cursor_row_0 <= row + corner_outer_h - 1
+    end
+
+    local primary_row = corner_row(is_top)
+    local flip_row = corner_row(not is_top)
+    if not covers_cursor(primary_row) then
+      chosen, side = { row = primary_row, height = corner_h }, (is_top and 'above' or 'below')
+    elseif not covers_cursor(flip_row) then
+      -- Auto-flip to the opposite corner: it must never cover the cursor line.
+      chosen, side = { row = flip_row, height = corner_h }, (is_top and 'below' or 'above')
+    else
+      -- Both corners would hide the cursor row: shrink into cursor-only avoidance.
+      chosen, side = cursor_pick(is_top and 'below' or 'above')
+    end
+  end
+
+  if not chosen or not side then
     return nil
   end
 
-  local max_content_w = math.max(1, screen_cols - horiz_border)
-  local content_w = math.min(req_w, max_content_w)
-  local outer_w = content_w + horiz_border
-
-  local win_row
-  local placement
-  local content_h = req_h
+  local content_w = math.min(req_w, math.max(1, screen_cols - ctx.horiz_border))
+  local outer_w = content_w + ctx.horiz_border
+  local content_h = math.max(1, math.min(chosen.height or req_h, screen_lines - vert_border))
   local outer_h = content_h + vert_border
 
-  if space_below >= outer_h then
-    win_row = cursor_row_0 + 1
-    placement = 'below'
-  elseif space_above >= outer_h then
-    win_row = cursor_row_0 - outer_h
-    placement = 'above'
-  elseif space_below >= space_above then
-    placement = 'below'
-    win_row = cursor_row_0 + 1
-    content_h = math.max(1, space_below - vert_border)
-    outer_h = content_h + vert_border
+  -- Horizontal anchor: corners pin to an edge, formula modes follow the formula
+  -- start column (falling back to the cursor when the anchor was not usable),
+  -- cursor modes follow the cursor.
+  local win_col
+  if corner_horizontal then
+    if corner_horizontal == 'right' then
+      win_col = math.max(0, screen_cols - outer_w)
+    else
+      win_col = 0
+    end
   else
-    placement = 'above'
-    content_h = math.max(1, space_above - vert_border)
-    outer_h = content_h + vert_border
-    win_row = math.max(0, cursor_row_0 - outer_h)
+    win_col = from_anchor and ctx.anchor_col_0 or cursor_col_0
+    if win_col + outer_w > screen_cols then
+      win_col = math.max(0, screen_cols - outer_w)
+    end
   end
 
-  local win_col = cursor_col_0
-  if win_col + outer_w > screen_cols then
-    win_col = math.max(0, screen_cols - outer_w)
-  end
-
+  local win_row = clamp(chosen.row, 0, math.max(0, screen_lines - outer_h))
   local zindex = tonumber(params.zindex) or 50
 
   return {
@@ -147,9 +615,16 @@ function M.compute_layout(params)
     height = content_h,
     outer_width = outer_w,
     outer_height = outer_h,
-    border = border,
+    border = ctx.border,
     offsets = offsets,
-    placement = placement,
+    placement = side,
+    mode = position,
+    from_anchor = from_anchor,
+    anchor = {
+      top = ctx.anchor_top_0 + 1,
+      bottom = ctx.anchor_bottom_0 + 1,
+      col = ctx.anchor_col_0 + 1,
+    },
     zindex = zindex,
     -- 1-indexed absolute screen coordinates of the float's inner content area
     img = {
@@ -162,15 +637,6 @@ function M.compute_layout(params)
   }
 end
 
-local function get_cursor_screenpos(target_win)
-  local win = (target_win and vim.api.nvim_win_is_valid(target_win)) and target_win or vim.api.nvim_get_current_win()
-  local pos = vim.api.nvim_win_get_cursor(win)
-  local sp = vim.fn.screenpos(win, pos[1], pos[2] + 1)
-  local row = (type(sp) == 'table' and sp.row and sp.row > 0) and sp.row or 1
-  local col = (type(sp) == 'table' and sp.col and sp.col > 0) and sp.col or 1
-  return row, col
-end
-
 local function apply_win_lines(buf, lines)
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -178,31 +644,39 @@ local function apply_win_lines(buf, lines)
 end
 
 --- Open or update the placeholder floating window for an image or error message.
----@param opts table { width, height, border?, error?, win?, zindex? }
+---@param opts table { width, height, border?, position?, range?, error?, win?, zindex?,
+---  cursor_row?, cursor_col?, anchor_top?, anchor_bottom?, anchor_col?, screen_lines?, screen_cols? }
 ---@return table|nil geom { winid, row, col, width, height, zindex, layout }
 function M.open_or_update(opts)
   opts = opts or {}
-  local cursor_row = opts.cursor_row
-  local cursor_col = opts.cursor_col
-  if not cursor_row or not cursor_col then
-    cursor_row, cursor_col = get_cursor_screenpos(opts.win)
-  end
-
-  local usable_lines = math.max(1, (vim.o.lines or 24) - (vim.o.cmdheight or 1))
-  local screen_cols = math.max(1, vim.o.columns or 80)
+  local anchor = M.resolve_anchor({
+    win = opts.win,
+    range = opts.range,
+    cursor_row = opts.cursor_row,
+    cursor_col = opts.cursor_col,
+    anchor_top = opts.anchor_top,
+    anchor_bottom = opts.anchor_bottom,
+    anchor_col = opts.anchor_col,
+    screen_lines = opts.screen_lines,
+    screen_cols = opts.screen_cols,
+  })
 
   local layout = M.compute_layout({
     width = opts.width,
     height = opts.height,
     border = opts.border,
-    cursor_row = cursor_row,
-    cursor_col = cursor_col,
-    screen_lines = opts.screen_lines or usable_lines,
-    screen_cols = opts.screen_cols or screen_cols,
+    position = opts.position,
+    cursor_row = anchor.cursor_row,
+    cursor_col = anchor.cursor_col,
+    anchor_top = anchor.top,
+    anchor_bottom = anchor.bottom,
+    anchor_col = anchor.col,
+    screen_lines = anchor.screen_lines,
+    screen_cols = anchor.screen_cols,
     zindex = opts.zindex,
   })
 
-  -- No row fits above or below the cursor: leave any existing float untouched.
+  -- No row fits anywhere without covering the cursor: leave any existing float untouched.
   if not layout then
     return nil
   end
@@ -297,7 +771,7 @@ end
 
 --- Show a plain-text error float (used when the first frame fails).
 ---@param message string
----@param opts table|nil { border?, win?, max_width?, zindex? }
+---@param opts table|nil { border?, position?, range?, win?, max_width?, zindex? }
 ---@return table|nil geom nil when the screen has no free row next to the cursor
 function M.show_error(message, opts)
   opts = opts or {}
@@ -335,6 +809,8 @@ function M.show_error(message, opts)
     width = width,
     height = height,
     border = border,
+    position = opts.position,
+    range = opts.range,
     error = 'mathpeek error',
     lines = lines,
     win = opts.win,

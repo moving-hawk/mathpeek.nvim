@@ -15,6 +15,10 @@ local window = require('mathpeek.ui.window')
 local AUGROUP_NAME = 'mathpeek'
 local LIFECYCLE_AUGROUP = 'mathpeek_lifecycle'
 
+-- Supersampling factor fallback: `setup()` always materializes `oversample`, but
+-- internally injected configs (tests, `configure()`) may omit it.
+local DEFAULT_OVERSAMPLE = 2.0
+
 local ctrl = {
   enabled = false,
   state = 'Hidden', -- 'Hidden' | 'Pending' | 'Shown' | 'Stale' | 'ErrorText'
@@ -25,6 +29,7 @@ local ctrl = {
   debounce_pos = nil, -- { buf, row, col } cursor position when debounce was armed
   last_render_key = nil,
   last_geom = nil, -- { width, height }
+  last_range = nil, -- { sr, sc, er, ec } of the formula backing the current frame
   last_error = nil,
   active_buf = nil,
   active_win = nil,
@@ -32,6 +37,33 @@ local ctrl = {
   mode_fn = nil,
   render_fn = nil,
 }
+
+--- Clamp a user-provided `oversample` to a positive finite number.
+--- Invalid values (nil, non-numeric, <= 0, NaN, inf) fall back to 2.0.
+---@param value any
+---@return number
+function M.sanitize_oversample(value)
+  local n = tonumber(value)
+  if n == nil or n ~= n or n == math.huge or n <= 0 then
+    return DEFAULT_OVERSAMPLE
+  end
+  return n
+end
+
+--- Extract the float-placement options for `ui/window.lua`.
+---@param opts table|nil
+---@return table window_opts
+local function window_opts(opts)
+  opts = opts or {}
+  return {
+    border = ctrl.config.border,
+    position = ctrl.config.position,
+    range = opts.range,
+    win = opts.win,
+    cursor_row = opts.cursor_row,
+    cursor_col = opts.cursor_col,
+  }
+end
 
 local lifecycle_ready = false
 
@@ -197,12 +229,7 @@ local function handle_failure(err, opts)
     window.set_error_status(msg, { border = ctrl.config.border })
   else
     ctrl.state = 'ErrorText'
-    window.show_error(msg, {
-      border = ctrl.config.border,
-      win = opts.win,
-      cursor_row = opts.cursor_row,
-      cursor_col = opts.cursor_col,
-    })
+    window.show_error(msg, window_opts(opts))
   end
 end
 
@@ -210,14 +237,10 @@ local function apply_rendered_png(png_bytes, w, h, cell_w, cell_h, payload_key, 
   local width_cells = math.max(1, math.ceil(w / cell_w))
   local height_cells = math.max(1, math.ceil(h / cell_h))
 
-  local geom = window.open_or_update({
-    width = width_cells,
-    height = height_cells,
-    border = ctrl.config.border,
-    win = opts.win,
-    cursor_row = opts.cursor_row,
-    cursor_col = opts.cursor_col,
-  })
+  local wopts = window_opts(opts)
+  wopts.width = width_cells
+  wopts.height = height_cells
+  local geom = window.open_or_update(wopts)
 
   -- Extremely flat split: not even one content row is available. Skip the
   -- float entirely rather than covering the cursor line.
@@ -246,6 +269,9 @@ local function apply_rendered_png(png_bytes, w, h, cell_w, cell_h, payload_key, 
   ctrl.last_render_key = payload_key
   ctrl.last_geom = { width = width_cells, height = height_cells }
   ctrl.last_error = nil
+  if opts.range ~= nil then
+    ctrl.last_range = opts.range
+  end
 
   return {
     img_id = img_id,
@@ -293,11 +319,21 @@ local function dispatch_render(payload, opts)
 
     local cell_w, cell_h = cell_px[1], cell_px[2]
     local scale = tonumber(ctrl.config.scale) or 1.0
-    local max_cols = (type(ctrl.config.max_size) == 'table' and tonumber(ctrl.config.max_size[1])) or 80
-    local max_rows = (type(ctrl.config.max_size) == 'table' and tonumber(ctrl.config.max_size[2])) or 24
-    local px_per_pt = (scale * cell_h) / 11.0
+    local cfg_max_cols = (type(ctrl.config.max_size) == 'table' and tonumber(ctrl.config.max_size[1])) or 80
+    local cfg_max_rows = (type(ctrl.config.max_size) == 'table' and tonumber(ctrl.config.max_size[2])) or 24
+    -- Supersampling: rasterize at `oversample` times the real cell size and let the
+    -- terminal downscale into display cells, so glyph edges get real antialiasing.
+    local oversample = M.sanitize_oversample(ctrl.config.oversample)
+    local eff_cell_w = math.max(1, math.floor(cell_w * oversample + 0.5))
+    local eff_cell_h = math.max(1, math.floor(cell_h * oversample + 0.5))
+    local px_per_pt = (scale * eff_cell_h) / 11.0
     local fg = get_normal_fg()
-    local max_px = { math.floor(max_cols * cell_w), math.floor(max_rows * cell_h) }
+    -- Size the pixel budget against the space the float can actually occupy, so a
+    -- cramped split shrinks the image instead of clipping (re-compressing) it.
+    local avail_cols, avail_rows = window.available_cells(window_opts(opts))
+    local max_cols = math.max(1, math.min(cfg_max_cols, avail_cols))
+    local max_rows = math.max(1, math.min(cfg_max_rows, avail_rows))
+    local max_px = { math.floor(max_cols * eff_cell_w), math.floor(max_rows * eff_cell_h) }
 
     local cache_key = cache.make_key({
       lang = payload.lang,
@@ -307,14 +343,23 @@ local function dispatch_render(payload, opts)
       root = payload.root,
       fg = fg,
       px_per_pt = px_per_pt,
-      cell_px = { cell_w, cell_h },
+      -- Effective (supersampled) cell size: distinct from the real cell size, so
+      -- changing `oversample` invalidates cached frames.
+      cell_px = { eff_cell_w, eff_cell_h },
       max_px = max_px,
     })
 
     local cached = cache.get(cache_key)
     if cached then
-      local info, apply_err =
-        apply_rendered_png(cached.png_bytes, cached.width_px, cached.height_px, cell_w, cell_h, payload.key, opts)
+      local info, apply_err = apply_rendered_png(
+        cached.png_bytes,
+        cached.width_px,
+        cached.height_px,
+        eff_cell_w,
+        eff_cell_h,
+        payload.key,
+        opts
+      )
       if type(opts.on_done) == 'function' then
         opts.on_done(info ~= nil, info or apply_err)
       end
@@ -330,7 +375,7 @@ local function dispatch_render(payload, opts)
       style = {
         fg = fg,
         px_per_pt = px_per_pt,
-        cell_px = { cell_w, cell_h },
+        cell_px = { eff_cell_w, eff_cell_h },
         max_px = max_px,
       },
     }
@@ -386,7 +431,7 @@ local function dispatch_render(payload, opts)
         height_px = h,
       })
 
-      local info, apply_err = apply_rendered_png(png_bytes, w, h, cell_w, cell_h, payload.key, opts)
+      local info, apply_err = apply_rendered_png(png_bytes, w, h, eff_cell_w, eff_cell_h, payload.key, opts)
       if type(opts.on_done) == 'function' then
         opts.on_done(info ~= nil, info or apply_err)
       end
@@ -395,16 +440,23 @@ local function dispatch_render(payload, opts)
 end
 
 local function reposition_current(win, opts)
+  opts = opts or {}
+  local range = opts.range
+  if range == nil then
+    range = ctrl.last_range
+  end
   if ctrl.state == 'Shown' or ctrl.state == 'Stale' then
     if img.current_id() ~= nil and window.is_open() and ctrl.last_geom then
       local geom = window.open_or_update({
         width = ctrl.last_geom.width,
         height = ctrl.last_geom.height,
         border = ctrl.config.border,
+        position = ctrl.config.position,
+        range = range,
         error = (ctrl.state == 'Stale') and ctrl.last_error or nil,
-        win = win,
-        cursor_row = opts and opts.cursor_row,
-        cursor_col = opts and opts.cursor_col,
+        win = win or opts.win,
+        cursor_row = opts.cursor_row,
+        cursor_col = opts.cursor_col,
       })
       if not geom then
         return false
@@ -421,9 +473,11 @@ local function reposition_current(win, opts)
   elseif ctrl.state == 'ErrorText' and window.is_open() and ctrl.last_error then
     window.show_error(ctrl.last_error, {
       border = ctrl.config.border,
+      position = ctrl.config.position,
+      range = range,
       win = win,
-      cursor_row = opts and opts.cursor_row,
-      cursor_col = opts and opts.cursor_col,
+      cursor_row = opts.cursor_row,
+      cursor_col = opts.cursor_col,
     })
     return true
   end
@@ -438,6 +492,7 @@ function M.hide()
   ctrl.state = 'Hidden'
   ctrl.last_render_key = nil
   ctrl.last_geom = nil
+  ctrl.last_range = nil
   ctrl.last_error = nil
   ctrl.active_buf = nil
   ctrl.active_win = nil
@@ -494,6 +549,7 @@ function M.update(opts)
 
   ctrl.active_buf = bufnr
   ctrl.active_win = win
+  ctrl.last_range = formula.range
 
   local payload, prep_err = build_pipeline_payload(bufnr, formula, opts)
   if not payload then
@@ -502,6 +558,7 @@ function M.update(opts)
     end
     handle_failure(prep_err, {
       win = win,
+      range = formula.range,
       cursor_row = opts.cursor_row,
       cursor_col = opts.cursor_col,
     })
@@ -519,6 +576,7 @@ function M.update(opts)
 
   dispatch_render(payload, {
     win = win,
+    range = formula.range,
     cursor_row = opts.cursor_row,
     cursor_col = opts.cursor_col,
   })
@@ -543,10 +601,13 @@ function M.render_manual(expr, opts)
   local win = opts.win or vim.api.nvim_get_current_win()
   ctrl.active_win = win
   ctrl.active_buf = (win and vim.api.nvim_win_is_valid(win)) and vim.api.nvim_win_get_buf(win) or nil
+  -- Manual renders carry no formula range: the float anchors to the cursor row.
+  ctrl.last_range = nil
 
   dispatch_render(payload, {
     manual = true,
     win = opts.win,
+    range = opts.range,
     cursor_row = opts.cursor_row,
     cursor_col = opts.cursor_col,
     on_done = opts.on_done,

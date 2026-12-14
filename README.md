@@ -15,6 +15,8 @@ Neovim 0.13+ 的浮窗数学预览插件：光标进入 Markdown / LaTeX / Typst
 - **实时光标标记**：在公式源码中注入唯一零宽占位 token，随宏实参透传；词法安全吸附避免注入改变语法结构。
 - **TeX 宏展开**：Token 级展开（支持 `\newcommand` / `\renewcommand` / `\providecommand`、简单 `\def`、`\DeclareMathOperator`），来源为缓冲区定义 → `macros` 配置 → `macro_files` → 可选 texlab。
 - **Typst 前导**：自动收集公式之前的顶层 `#let` / `#import`，并判定项目 root 作只读解析根。
+- **超采样清晰度**：默认按 2× cell 像素光栅化再由终端缩放回显示 cell，字形边缘有真正的抗锯齿，而不是把 1× 位图放大。
+- **公式锚定定位**：浮窗默认贴公式块上方（不压正文），可选贴在公式下方、编辑器四角或光标跟随；任何模式都不会覆盖光标行。
 - **稳健的 UI 生命周期**：LRU 缓存 + 防抖 + 单飞合并；离开缓冲区 / 窗口、滚动、补全菜单出现、改变配色都会正确隐藏或重排。
 - **零外部 Lua 依赖**：只用 Neovim 0.13+ 内置能力（`vim.ui.img`、`vim.tty`、`vim.system`、`vim.treesitter`、`vim.base64`）。
 - **安装与诊断开箱可用**：`:MathpeekInstall` 下载预编译二进制并校验 SHA-256，失败回退本地 `cargo build`；`:checkhealth mathpeek` 报告环境与 daemon 状态。
@@ -122,7 +124,9 @@ require('mathpeek').setup({
   modes = { 'n', 'i' },
   debounce_ms = 40,
   scale = 1.0,
+  oversample = 2.0,
   max_size = { 80, 24 },
+  position = 'formula-above',
   border = 'rounded',
   cache_size = 64,
   macros = {},
@@ -143,7 +147,9 @@ require('mathpeek').setup({
 | `modes` | `{ 'n', 'i' }` | 生效的模式（按模式名首字符匹配）；空表表示全部启用 |
 | `debounce_ms` | `40` | `TextChangedI` 尾沿防抖毫秒数；首次进入公式立即渲染 |
 | `scale` | `1.0` | 渲染缩放，1em ≈ `scale` × 终端 cell 高度 |
-| `max_size` | `{ 80, 24 }` | 预览最大尺寸（cell 列、行）；超限时 daemon 等比缩小 |
+| `oversample` | `2.0` | 超采样倍率：按 `oversample` × 终端 cell 像素光栅化，再由终端缩放回显示 cell，从而得到真正的抗锯齿边缘；`1.0` 关闭超采样。非法值（非正数、非数字、`inf`/`NaN`）回退 `2.0` |
+| `max_size` | `{ 80, 24 }` | 预览最大尺寸（cell 列、行）。实际像素预算还会与当前浮窗可用空间取 `math.min`，超限时 daemon 等比缩小，避免浮窗裁剪造成二次压缩 |
+| `position` | `'formula-above'` | 浮窗定位模式，见下文「浮窗定位」 |
 | `border` | `'rounded'` | 浮窗边框，取值同 `nvim_open_win()` 的 `border`（`'rounded'`、`'single'`、`'double'`、`'shadow'`、`'none'`、表等） |
 | `cache_size` | `64` | PNG 结果 LRU 条目上限，键含语言、注入后源码、前导、前景色与像素参数 |
 | `macros` | `{}` | 额外 TeX 宏表：`name = 'body'`，或 `name = { body = '...', nargs = 1, default = '...' }` |
@@ -154,6 +160,19 @@ require('mathpeek').setup({
 | `default_cell_px` | `{ 10, 20 }` | `vim.tty` 的 CSI 16 t 终端测量失败时回退的 cell 像素尺寸 |
 
 宏来源优先级：当前缓冲区定义 > `macros` > `macro_files` > texlab 补充。
+
+### 浮窗定位
+
+`position` 决定浮窗落在哪里；任何模式下浮窗（**含边框**）都不会覆盖光标所在行。
+
+| 取值 | 行为 |
+| :--- | :--- |
+| `'formula-above'`（默认） | 锚定在当前公式块起止行**上方** + 公式起始列；上方放不下则尝试公式块下方；仍放不下则回退为仅避让光标行（先上后下） |
+| `'formula-below'` | 优先公式块下方 → 公式块上方 → 回退光标行 |
+| `'top-right'` / `'bottom-right'` / `'top-left'` / `'bottom-left'` | 固定贴当前编辑器四角；若浮窗会覆盖光标行则自动上下翻转到对侧，仍不行则避让光标行 |
+| `'cursor-above'` / `'cursor-below'` | 保留光标跟随模式（优先上 / 下，空间不足翻转） |
+
+未知取值会回退到 `'formula-above'`（`ui/window.lua` 内部的 `compute_layout()` 在未传 `position` 时保持旧的光标跟随行为）。
 
 ## 命令速查
 
@@ -178,7 +197,7 @@ require('mathpeek').setup({
 | `render_expr(expr, opts)` | 无 | 手动渲染单条公式；`opts = { lang, display, preamble, root, win, on_done }` |
 | `hide()` | 无 | 隐藏浮窗并释放图像 |
 
-`render_expr` 成功时 `on_done(true, res)`，`res = { img_id, winid, width_px, height_px, width_cells, height_cells }`；失败时 `on_done(false, err)`，`err.kind` 为 `'convert'` / `'compile'` / `'import'` / `'timeout'` / `'protocol'` / `'ui'` 之一。
+`render_expr` 成功时 `on_done(true, res)`，`res = { img_id, winid, width_px, height_px, width_cells, height_cells }`（`width_px` / `height_px` 是超采样后的像素尺寸，`width_cells` / `height_cells` 是实际占用的终端 cell 数）；失败时 `on_done(false, err)`，`err.kind` 为 `'convert'` / `'compile'` / `'import'` / `'timeout'` / `'protocol'` / `'ui'` 之一；请求被更新的渲染或 `hide()` 取代时回调仍会被调用，`err.kind` 为 `'superseded'`。
 
 ## 健康检查与故障排查
 
@@ -190,7 +209,7 @@ require('mathpeek').setup({
 
 - Neovim 版本是否 `>= 0.13`；
 - `vim.ui.img` 是否可用（不可用说明终端不支持 Kitty 图形协议，或不是图形会话）；
-- `vim.tty.request` 是否可用、当前 cell 像素尺寸（测量失败时用 `default_cell_px`）；
+- `vim.tty.request` 是否可用、当前 cell 像素尺寸，并明确区分「已通过 CSI 16 t 测得真实 cell_px」与「尚未测量（当前显示 `default_cell_px` 回退值，首次渲染时自动测量）」；
 - `markdown_inline` / `latex` / `typst` Treesitter parser（缺失只影响提取精度，自动回落到扫描器）；
 - daemon 二进制路径、hello 握手（协议号与版本）；
 - texlab 是否存在 / 已附着（可选增强，缺失不影响基本功能）；

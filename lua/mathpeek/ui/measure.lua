@@ -5,7 +5,13 @@ local PNG_SIG = '\137PNG\r\n\26\n'
 local DEFAULT_CELL_PX = { 10, 20 }
 
 local cached_cell_px = nil
+-- Whether `cached_cell_px` came from a real CSI 16 t response (as opposed to the
+-- `default_cell_px` fallback). Surfaced by `:checkhealth mathpeek`.
+local measured_from_terminal = false
 local measuring = false
+-- Generation counter: bumped whenever a measurement starts or is superseded, so a
+-- late CSI 16 t answer from an older generation cannot pollute newer state.
+local epoch = 0
 local pending_callbacks = {}
 local pending_timer = nil
 
@@ -93,6 +99,15 @@ local function close_timer(timer)
   pcall(timer.close, timer)
 end
 
+--- Invalidate any in-flight measurement and release its timer.
+--- Waiters stay queued and are served by the next generation.
+local function supersede_generation()
+  epoch = epoch + 1
+  measuring = false
+  close_timer(pending_timer)
+  pending_timer = nil
+end
+
 --- Whether any terminal UI is attached. CSI 16 t responses can only be produced
 --- by an attached UI, so headless sessions (CI, `nvim --headless -l`) must not
 --- request terminal geometry.
@@ -106,7 +121,7 @@ end
 
 --- Measure cell pixel size asynchronously via vim.tty.request('\027[16t', ...).
 --- Falls back to default_cell_px if vim.tty is unavailable, errors, or times out.
----@param opts table|nil { timeout?: number, default_cell_px?: number[] }
+---@param opts table|nil { timeout?: number, default_cell_px?: number[], tty?: table }
 ---@param cb fun(cell_px: number[])
 function M.measure_cell_px(opts, cb)
   if type(opts) == 'function' then
@@ -125,14 +140,20 @@ function M.measure_cell_px(opts, cb)
     return
   end
 
-  local tty = vim.tty
-  if type(tty) ~= 'table' or type(tty.request) ~= 'function' or not has_attached_ui() then
+  -- An injected `tty` (tests) also stands in for an attached UI.
+  local tty = opts.tty or vim.tty
+  local injected = opts.tty ~= nil
+  if type(tty) ~= 'table' or type(tty.request) ~= 'function' or not (injected or has_attached_ui()) then
     cached_cell_px = fallback
+    measured_from_terminal = false
     flush_callbacks(fallback)
     return
   end
 
   measuring = true
+  -- New generation: any late answer from an older one is dropped by `finish`.
+  epoch = epoch + 1
+  local my_epoch = epoch
   local settled = false
   local my_timer = nil
 
@@ -142,10 +163,16 @@ function M.measure_cell_px(opts, cb)
     end
     settled = true
     close_timer(my_timer)
+    if my_epoch ~= epoch then
+      -- Superseded by refresh()/_reset()/a newer measurement: drop the late answer
+      -- instead of overwriting the newer generation's state.
+      return
+    end
     if pending_timer == my_timer then
       pending_timer = nil
     end
     cached_cell_px = result or fallback
+    measured_from_terminal = result ~= nil
     flush_callbacks(cached_cell_px)
   end
 
@@ -157,14 +184,16 @@ function M.measure_cell_px(opts, cb)
   end
   my_timer = pending_timer
   if my_timer == nil then
-    finish(fallback)
+    -- No timer available: this is a fallback, not a terminal measurement.
+    finish(nil)
     return
   end
   my_timer:start(
     timeout,
     0,
     vim.schedule_wrap(function()
-      finish(fallback)
+      -- The terminal never answered CSI 16 t within the timeout.
+      finish(nil)
     end)
   )
 
@@ -183,7 +212,8 @@ function M.measure_cell_px(opts, cb)
 
   if not ok then
     local _ = err
-    finish(fallback)
+    -- vim.tty.request itself raised: nothing was measured.
+    finish(nil)
   end
 end
 
@@ -211,21 +241,32 @@ function M.get_cell_px(default_cell_px)
   return normalize_default(default_cell_px)
 end
 
+--- Whether cell_px was measured from the terminal via CSI 16 t.
+--- When false, `get_cell_px()` is reporting the `default_cell_px` fallback and a
+--- real measurement still has to happen on the first render.
+---@return boolean
+function M.is_measured()
+  return measured_from_terminal == true and cached_cell_px ~= nil
+end
+
 --- Invalidate cached measurement and re-measure (e.g. on VimResized).
 ---@param opts table|nil
 ---@param cb fun(cell_px: number[])|nil
 function M.refresh(opts, cb)
   cached_cell_px = nil
+  measured_from_terminal = false
+  -- Cancel the in-flight generation first: its late answer must not land on the
+  -- state produced by the fresh measurement started below.
+  supersede_generation()
   M.measure_cell_px(opts, cb)
 end
 
 --- Reset cached state (for unit tests).
 function M._reset()
   cached_cell_px = nil
-  measuring = false
+  measured_from_terminal = false
   pending_callbacks = {}
-  close_timer(pending_timer)
-  pending_timer = nil
+  supersede_generation()
 end
 
 return M

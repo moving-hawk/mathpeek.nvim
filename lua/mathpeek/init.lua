@@ -4,6 +4,7 @@ local M = {}
 local rpc = require('mathpeek.rpc')
 local controller = require('mathpeek.controller')
 local cache = require('mathpeek.cache')
+local window = require('mathpeek.ui.window')
 
 M.defaults = {
   enabled = true,
@@ -11,7 +12,9 @@ M.defaults = {
   modes = { 'n', 'i' },
   debounce_ms = 40,
   scale = 1.0,
+  oversample = 2.0,
   max_size = { 80, 24 },
+  position = 'formula-above',
   border = 'rounded',
   cache_size = 64,
   macros = {},
@@ -26,11 +29,24 @@ M.defaults = {
 
 local config = vim.deepcopy(M.defaults)
 
+--- Validate option values that must stay in a usable range.
+--- `oversample` must be a positive finite number (invalid values fall back to the
+--- 2.0 default); `position` must be one of `require('mathpeek.ui.window').POSITIONS`.
+---@param cfg table
+---@return table cfg
+local function sanitize(cfg)
+  cfg.oversample = controller.sanitize_oversample(cfg.oversample)
+  if not window.is_position(cfg.position) then
+    cfg.position = M.defaults.position
+  end
+  return cfg
+end
+
 --- Configure mathpeek.nvim with user options merged onto M.defaults.
 ---@param opts table|nil
 ---@return table config
 function M.setup(opts)
-  config = vim.tbl_deep_extend('force', vim.deepcopy(M.defaults), opts or {})
+  config = sanitize(vim.tbl_deep_extend('force', vim.deepcopy(M.defaults), opts or {}))
   rpc.configure({ daemon = config.daemon })
   cache.configure({ cache_size = config.cache_size })
   controller.configure(config)

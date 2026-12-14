@@ -469,7 +469,8 @@ end)
 -- ---------------------------------------------------------------------------
 -- 5. Controller 5-State Machine, Commands, Debounce, WinScrolled, PUM
 -- ---------------------------------------------------------------------------
-local function setup_controller_harness()
+local function setup_controller_harness(extra)
+  extra = extra or {}
   window.close()
   img._reset()
   measure._reset()
@@ -501,6 +502,18 @@ local function setup_controller_harness()
     },
   }
 
+  local cfg = vim.tbl_deep_extend('force', {
+    filetypes = { 'markdown', 'tex', 'plaintex', 'latex', 'typst' },
+    modes = { 'n', 'i' },
+    debounce_ms = 35,
+    scale = 1.0,
+    max_size = { 80, 24 },
+    border = 'rounded',
+    macros = {},
+    macro_files = {},
+    default_cell_px = { 10, 20 },
+  }, extra.config or {})
+
   controller._reset({
     pumvisible_fn = function()
       return pum_state
@@ -518,17 +531,7 @@ local function setup_controller_harness()
         end
       end)
     end,
-    config = {
-      filetypes = { 'markdown', 'tex', 'plaintex', 'latex', 'typst' },
-      modes = { 'n', 'i' },
-      debounce_ms = 35,
-      scale = 1.0,
-      max_size = { 80, 24 },
-      border = 'rounded',
-      macros = {},
-      macro_files = {},
-      default_cell_px = { 10, 20 },
-    },
+    config = cfg,
   })
 
   return {
@@ -798,6 +801,166 @@ test('controller keeps a VimLeavePre daemon shutdown registered even when disabl
   assert_eq(controller.get_state(), 'Hidden')
 
   h.teardown()
+end)
+
+-- ---------------------------------------------------------------------------
+-- 6. Supersampling (`oversample`) and space-aware render budget
+-- ---------------------------------------------------------------------------
+test('init defaults expose oversample/position and setup sanitizes invalid values', function()
+  assert_eq(mathpeek.defaults.oversample, 2.0, 'documented default oversample')
+  assert_eq(mathpeek.defaults.position, 'formula-above', 'documented default position')
+
+  assert_eq(controller.sanitize_oversample(3), 3)
+  assert_eq(controller.sanitize_oversample(0), 2.0, 'zero falls back to the default')
+  assert_eq(controller.sanitize_oversample(-1.5), 2.0, 'negative falls back to the default')
+  assert_eq(controller.sanitize_oversample('abc'), 2.0, 'non-numeric falls back to the default')
+  assert_eq(controller.sanitize_oversample(math.huge), 2.0, 'infinity falls back to the default')
+  assert_eq(controller.sanitize_oversample(0 / 0), 2.0, 'NaN falls back to the default')
+
+  local cfg = mathpeek.setup({
+    enabled = false,
+    oversample = 1.5,
+    position = 'bottom-left',
+    default_cell_px = { 10, 20 },
+  })
+  assert_eq(cfg.oversample, 1.5, 'valid oversample kept')
+  assert_eq(cfg.position, 'bottom-left', 'valid position kept')
+  assert_eq(mathpeek.get_config().position, 'bottom-left')
+
+  local bad = mathpeek.setup({
+    enabled = false,
+    oversample = 0,
+    position = 'sideways',
+    default_cell_px = { 10, 20 },
+  })
+  assert_eq(bad.oversample, 2.0, 'invalid oversample falls back to 2.0')
+  assert_eq(bad.position, 'formula-above', 'invalid position falls back to the plugin default')
+
+  controller._reset({})
+end)
+
+test('controller supersamples render requests and converts pixels back to display cells', function()
+  local h = setup_controller_harness({ config = { oversample = 2.0, scale = 1.0 } })
+  local done, ok_render, res = false, nil, nil
+  controller.render_manual('x+1', {
+    cursor_row = 3,
+    cursor_col = 5,
+    on_done = function(ok, r)
+      ok_render, res, done = ok, r, true
+    end,
+  })
+  vim.wait(200, function()
+    return done
+  end, 5)
+  assert_true(ok_render, 'manual render succeeded')
+
+  local req = h.rpc_calls[1]
+  assert_eq(req.style.cell_px[1], 20, 'render cell width is 2x the real cell')
+  assert_eq(req.style.cell_px[2], 40, 'render cell height is 2x the real cell')
+  assert_true(
+    math.abs(req.style.px_per_pt - 40 / 11) < 1e-9,
+    'px_per_pt follows the effective cell height, got ' .. tostring(req.style.px_per_pt)
+  )
+  assert_eq(req.style.max_px[1], 78 * 20, 'pixel budget uses the effective cell width')
+  assert_eq(req.style.max_px[2], 18 * 40, 'pixel budget uses the available float rows')
+  assert_eq(res.width_px, 80)
+  assert_eq(res.height_px, 40)
+  assert_eq(res.width_cells, 4, '80 px / 20 px per display cell')
+  assert_eq(res.height_cells, 1, '40 px / 40 px per display cell')
+
+  controller.hide()
+  h.teardown()
+
+  -- oversample = 1.0 must stay pixel-identical to the unsupersampled path
+  local h1 = setup_controller_harness({ config = { oversample = 1.0, scale = 1.0 } })
+  local done1, res1 = false, nil
+  controller.render_manual('x+1', {
+    cursor_row = 3,
+    cursor_col = 5,
+    on_done = function(ok, r)
+      done1, res1 = ok, r
+    end,
+  })
+  vim.wait(200, function()
+    return done1 ~= false
+  end, 5)
+  assert_true(done1, 'manual render succeeded with oversample 1.0')
+  assert_eq(h1.rpc_calls[1].style.cell_px[1], 10)
+  assert_eq(h1.rpc_calls[1].style.cell_px[2], 20)
+  assert_true(math.abs(h1.rpc_calls[1].style.px_per_pt - 20 / 11) < 1e-9, 'px_per_pt uses the real cell height')
+  assert_eq(h1.rpc_calls[1].style.max_px[1], 78 * 10)
+  assert_eq(h1.rpc_calls[1].style.max_px[2], 18 * 20)
+  assert_eq(res1.width_cells, 8, 'no supersampling -> one cell per real cell')
+  assert_eq(res1.height_cells, 2)
+
+  controller.hide()
+  h1.teardown()
+end)
+
+test('controller tightens the render budget to the space the float can use', function()
+  local h = setup_controller_harness({ config = { oversample = 2.0 } })
+  local orig_lines = vim.o.lines
+  vim.o.lines = 10
+  local done = false
+  controller.render_manual('y', {
+    cursor_row = 6,
+    cursor_col = 5,
+    on_done = function()
+      done = true
+    end,
+  })
+  vim.wait(200, function()
+    return done
+  end, 5)
+  vim.o.lines = orig_lines
+
+  -- 9 usable rows with the cursor on row 6: 5 rows above -> 3 content rows after
+  -- the two border rows. The daemon must be told about that smaller budget.
+  assert_eq(h.rpc_calls[1].style.max_px[2], 3 * 40, 'height budget tightened to the available rows')
+  assert_eq(h.rpc_calls[1].style.max_px[1], 78 * 20, 'width budget unchanged on a tall-enough screen')
+
+  controller.hide()
+  h.teardown()
+end)
+
+test('controller position=formula-above anchors the float above the formula block', function()
+  local buf = make_buf('tex', { 'line one', 'line two', 'line three', '$a+b$ here', 'line five' })
+  local formula_row = 4
+
+  local h = setup_controller_harness({ config = { position = 'formula-above' } })
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_win_set_cursor(0, { formula_row, 3 })
+  controller.enable()
+  vim.wait(200, function()
+    return controller.get_state() == 'Shown'
+  end, 5)
+  assert_eq(controller.get_state(), 'Shown')
+
+  local cursor_sp = vim.fn.screenpos(0, formula_row, 1).row
+  local cfg = vim.api.nvim_win_get_config(window.winid())
+  -- Fake PNG 80x40 px with oversample 2.0 -> 4x1 display cells, rounded border.
+  assert_eq(cfg.height, 1)
+  assert_true(cfg.row + cfg.height + 2 <= cursor_sp - 1, 'float chrome stays above the formula line')
+  local above_row = cfg.row
+  controller.hide()
+  h.teardown()
+
+  -- Cursor-following placement below the same formula must land lower down.
+  local h2 = setup_controller_harness({ config = { position = 'cursor-below' } })
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_win_set_cursor(0, { formula_row, 3 })
+  controller.enable()
+  vim.wait(200, function()
+    return controller.get_state() == 'Shown'
+  end, 5)
+  assert_eq(controller.get_state(), 'Shown')
+  local cfg2 = vim.api.nvim_win_get_config(window.winid())
+  assert_eq(cfg2.row, cursor_sp, 'cursor-below starts on the row below the cursor line')
+  assert_true(cfg2.row > above_row, 'formula-above and cursor-below disagree on placement')
+
+  controller.hide()
+  h2.teardown()
+  vim.api.nvim_buf_delete(buf, { force = true })
 end)
 
 test('no unexpected global variables leaked by Phase 2 modules', function()

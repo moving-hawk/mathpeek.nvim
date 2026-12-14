@@ -1044,6 +1044,488 @@ test('window opens real focusable=false float, supports DiagnosticWarn footer an
 end)
 
 -- ---------------------------------------------------------------------------
+-- 5b. `position` modes: formula anchoring, corner pinning, space accounting
+-- ---------------------------------------------------------------------------
+test('window knows the supported position names and normalizes unknown values', function()
+  for _, name in ipairs(window.POSITIONS) do
+    assert_true(window.is_position(name), 'supported position: ' .. name)
+    assert_eq(window.normalize_position(name), name)
+  end
+  assert_eq(window.is_position('sideways'), false)
+  assert_eq(window.is_position(nil), false)
+  assert_eq(window.normalize_position('sideways'), 'cursor-below', 'unknown position falls back to cursor-below')
+  assert_eq(window.normalize_position(nil), 'cursor-below')
+end)
+
+test('window.compute_layout formula-above prefers above the block, then below, then cursor avoidance', function()
+  local above = window.compute_layout({
+    width = 20,
+    height = 4,
+    border = 'none',
+    position = 'formula-above',
+    cursor_row = 10,
+    cursor_col = 5,
+    anchor_top = 10,
+    anchor_bottom = 12,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(above.mode, 'formula-above')
+  assert_eq(above.placement, 'above')
+  assert_true(above.from_anchor, 'anchored to the formula block')
+  assert_eq(above.win_row, 5)
+  assert_true(above.win_row + above.outer_height <= 9, 'float sits entirely above the formula start row')
+  assert_eq(above.img.row, 6, 'borderless image row is win_row + 1')
+
+  -- No room above the block -> below it
+  local below = window.compute_layout({
+    width = 20,
+    height = 4,
+    border = 'none',
+    position = 'formula-above',
+    cursor_row = 2,
+    cursor_col = 5,
+    anchor_top = 2,
+    anchor_bottom = 2,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(below.placement, 'below')
+  assert_true(below.from_anchor, 'still anchored to the block, just on the other side')
+  -- 0-indexed row right below the block (screen row 2) is 2
+  assert_eq(below.win_row, 2)
+
+  -- No room on either side of the block -> cursor-only avoidance, up first
+  local fallback = window.compute_layout({
+    width = 20,
+    height = 8,
+    border = 'none',
+    position = 'formula-above',
+    cursor_row = 8,
+    cursor_col = 5,
+    anchor_top = 8,
+    anchor_bottom = 8,
+    screen_lines = 10,
+    screen_cols = 80,
+  })
+  assert_eq(fallback.placement, 'above', 'cursor fallback tries the preferred side first')
+  assert_true(not fallback.from_anchor, 'degraded to cursor-row anchoring')
+  assert_eq(fallback.win_row, 0)
+  assert_eq(fallback.height, 7, 'shrunk to the space above the cursor row')
+  assert_true(fallback.win_row + fallback.outer_height <= 7, 'never covers cursor row 8')
+end)
+
+test('window.compute_layout formula-below prefers below the block and flips above when needed', function()
+  local below = window.compute_layout({
+    width = 20,
+    height = 4,
+    border = 'none',
+    position = 'formula-below',
+    cursor_row = 11,
+    cursor_col = 5,
+    anchor_top = 10,
+    anchor_bottom = 12,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(below.placement, 'below')
+  assert_eq(below.win_row, 12)
+  assert_true(below.from_anchor)
+
+  -- Block near the bottom: below does not fit, so go above it instead
+  local above = window.compute_layout({
+    width = 20,
+    height = 4,
+    border = 'none',
+    position = 'formula-below',
+    cursor_row = 21,
+    cursor_col = 5,
+    anchor_top = 20,
+    anchor_bottom = 22,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(above.placement, 'above')
+  assert_eq(above.win_row, 15)
+  assert_true(above.from_anchor)
+end)
+
+test('window.compute_layout corner positions pin to an edge and never cover the cursor row', function()
+  local top_right = window.compute_layout({
+    width = 10,
+    height = 3,
+    border = 'none',
+    position = 'top-right',
+    cursor_row = 10,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(top_right.mode, 'top-right')
+  assert_eq(top_right.win_row, 0)
+  assert_eq(top_right.win_col, 70)
+  assert_eq(top_right.placement, 'above')
+
+  local bottom_left = window.compute_layout({
+    width = 10,
+    height = 3,
+    border = 'none',
+    position = 'bottom-left',
+    cursor_row = 10,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(bottom_left.win_row, 21)
+  assert_eq(bottom_left.win_col, 0)
+  assert_eq(bottom_left.placement, 'below')
+
+  -- The pinned corner would cover the cursor row -> flip vertically
+  local flipped_top = window.compute_layout({
+    width = 10,
+    height = 3,
+    border = 'none',
+    position = 'top-right',
+    cursor_row = 2,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(flipped_top.win_row, 21)
+  assert_eq(flipped_top.placement, 'below', 'flipped to the opposite corner')
+
+  local flipped_bottom = window.compute_layout({
+    width = 10,
+    height = 3,
+    border = 'none',
+    position = 'bottom-right',
+    cursor_row = 23,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(flipped_bottom.win_row, 0)
+  assert_eq(flipped_bottom.placement, 'above', 'flipped to the opposite corner')
+
+  -- Neither corner avoids the cursor row -> shrink into cursor-only avoidance
+  local escaped = window.compute_layout({
+    width = 10,
+    height = 24,
+    border = 'none',
+    position = 'top-right',
+    cursor_row = 10,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(escaped.placement, 'below')
+  assert_eq(escaped.win_row, 10)
+  assert_eq(escaped.height, 14, 'shrunk below the cursor row')
+  assert_true(escaped.win_row > 9, 'cursor row 10 is never covered')
+end)
+
+test('window.compute_layout keeps cursor-above/cursor-below semantics', function()
+  local above = window.compute_layout({
+    width = 10,
+    height = 3,
+    border = 'none',
+    position = 'cursor-above',
+    cursor_row = 10,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(above.placement, 'above')
+  assert_eq(above.win_row, 6)
+
+  local below = window.compute_layout({
+    width = 10,
+    height = 3,
+    border = 'none',
+    position = 'cursor-below',
+    cursor_row = 10,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(below.placement, 'below')
+  assert_eq(below.win_row, 10)
+
+  local legacy = window.compute_layout({
+    width = 10,
+    height = 3,
+    border = 'none',
+    cursor_row = 10,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(legacy.mode, 'cursor-below', 'omitting position keeps cursor-following placement')
+  assert_eq(legacy.win_row, 10)
+  assert_eq(legacy.win_col, 4, 'cursor-following keeps the cursor column')
+end)
+
+test('window.compute_layout degrades to borderless for formula positions on flat splits', function()
+  local layout = window.compute_layout({
+    width = 12,
+    height = 5,
+    border = 'rounded',
+    position = 'formula-above',
+    cursor_row = 2,
+    cursor_col = 1,
+    anchor_top = 2,
+    anchor_bottom = 2,
+    screen_lines = 4,
+    screen_cols = 80,
+  })
+  assert_true(layout ~= nil, 'layout still produced after degradation')
+  assert_eq(layout.border, 'none')
+  assert_eq(layout.outer_height, layout.height)
+  assert_eq(layout.placement, 'below')
+  assert_eq(layout.win_row, 2)
+  assert_eq(layout.height, 2)
+  local cursor_row_0 = 1
+  assert_true(
+    layout.win_row > cursor_row_0 or layout.win_row + layout.outer_height - 1 < cursor_row_0,
+    'degraded float never covers the cursor row'
+  )
+  assert_eq(layout.img.row, layout.win_row + 1)
+end)
+
+test('window.available_cells reports the content cells a float may use', function()
+  local cols, rows = window.available_cells({
+    border = 'rounded',
+    cursor_row = 12,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(cols, 78, 'two border columns are reserved')
+  assert_eq(rows, 10, 'best cursor side minus two border rows')
+
+  -- A multi-line block that extends below the cursor keeps the taller side above
+  local acols, arows = window.available_cells({
+    border = 'rounded',
+    cursor_row = 21,
+    cursor_col = 5,
+    anchor_top = 20,
+    anchor_bottom = 22,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(acols, 78)
+  assert_eq(arows, 18)
+
+  -- Flat split: the border is dropped, so the full height stays usable
+  local fcols, frows = window.available_cells({
+    border = 'rounded',
+    cursor_row = 2,
+    cursor_col = 1,
+    screen_lines = 4,
+    screen_cols = 80,
+  })
+  assert_eq(fcols, 80)
+  assert_eq(frows, 2)
+
+  -- Not even a content row: still report the 1x1 minimum
+  local mcols, mrows = window.available_cells({
+    border = 'rounded',
+    cursor_row = 1,
+    cursor_col = 1,
+    screen_lines = 1,
+    screen_cols = 80,
+  })
+  assert_eq(mcols, 1)
+  assert_eq(mrows, 1)
+
+  -- `position` changes where the float lands, not how much space it may use
+  local tcols, trows = window.available_cells({
+    border = 'rounded',
+    position = 'top-right',
+    cursor_row = 12,
+    cursor_col = 5,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(tcols, cols)
+  assert_eq(trows, rows)
+end)
+
+test('window.resolve_anchor clamps scrolled-out anchors to the split window bounds', function()
+  window.close()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local lines = {}
+  for i = 1, 60 do
+    lines[i] = 'split filler ' .. i
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_win_set_cursor(0, { 50, 0 })
+
+  vim.cmd('split')
+  local top_win = vim.api.nvim_get_current_win()
+  vim.cmd('wincmd j')
+  local bottom_win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_cursor(bottom_win, { 50, 0 })
+
+  local function win_top(win)
+    return vim.api.nvim_win_get_position(win)[1] + 1
+  end
+  local function win_bottom(win)
+    local pos = vim.api.nvim_win_get_position(win)
+    return pos[1] + vim.api.nvim_win_get_height(win)
+  end
+
+  local screen_lines = math.max(1, (vim.o.lines or 24) - (vim.o.cmdheight or 1))
+
+  -- Cleanup must survive assertion failures, otherwise later tests inherit the split.
+  local function cleanup()
+    if vim.api.nvim_win_is_valid(top_win) and #vim.api.nvim_tabpage_list_wins(0) > 1 then
+      pcall(vim.api.nvim_win_close, top_win, true)
+    end
+    if vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+  end
+
+  local ok, err = pcall(function()
+    -- A. Block start scrolled above the bottom window: clamp to that window's top row.
+    local w0 = vim.api.nvim_win_call(bottom_win, function()
+      return vim.fn.line('w0')
+    end)
+    assert_true(w0 > 5, 'bottom window is scrolled down')
+    assert_true(win_top(bottom_win) > 1, 'bottom window does not start at the editor top')
+    local cursor_row = vim.fn.screenpos(bottom_win, 50, 1).row
+    assert_true(cursor_row > win_top(bottom_win), 'formula line is inside the bottom window')
+
+    local anchor_bottom_win = window.resolve_anchor({
+      win = bottom_win,
+      -- 0-indexed: block starts above the window and ends on the cursor line
+      range = { w0 - 5, 0, 49, 0 },
+    })
+    assert_eq(anchor_bottom_win.top, win_top(bottom_win), 'clamped to the split window top')
+    assert_true(anchor_bottom_win.top > 1)
+    assert_eq(anchor_bottom_win.bottom, cursor_row)
+
+    -- B. Block entirely below the top window: clamp to that window's last row.
+    vim.api.nvim_win_set_cursor(top_win, { 1, 0 })
+    local wlast = vim.api.nvim_win_call(top_win, function()
+      return vim.fn.line('w$')
+    end)
+    assert_true(wlast < 40, 'top window shows the beginning of the buffer')
+    assert_true(win_bottom(top_win) < screen_lines, 'top window ends above the editor bottom')
+
+    local anchor_top_win = window.resolve_anchor({
+      win = top_win,
+      range = { wlast + 4, 0, wlast + 9, 0 },
+      cursor_row = win_bottom(top_win),
+      cursor_col = 1,
+    })
+    assert_eq(anchor_top_win.bottom, win_bottom(top_win), 'clamped to the split window bottom')
+    assert_true(anchor_top_win.bottom < screen_lines)
+  end)
+
+  cleanup()
+  assert_true(ok, tostring(err))
+end)
+
+test('window.resolve_anchor follows the last wrapped screen row of the formula', function()
+  window.close()
+  local long_line = '$' .. string.rep('x+', 30) .. 'y$'
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'intro', long_line, 'outro' })
+  vim.api.nvim_win_set_buf(0, buf)
+
+  vim.cmd('vsplit')
+  local win = vim.api.nvim_get_current_win()
+  vim.api.nvim_win_set_width(win, 20)
+  vim.wo[win].wrap = true
+  vim.api.nvim_win_set_cursor(win, { 2, 3 })
+
+  local function cleanup()
+    if vim.api.nvim_win_is_valid(win) and #vim.api.nvim_tabpage_list_wins(0) > 1 then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+    if vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+  end
+
+  local ok, err = pcall(function()
+    local first_row = vim.fn.screenpos(win, 2, 1).row
+    local last_col = #long_line
+    local last_row = vim.fn.screenpos(win, 2, last_col).row
+    assert_true(last_row > first_row, 'the formula line wraps over several screen rows')
+
+    -- 0-indexed single-line range covering the whole line (ec = last byte offset)
+    local anchor = window.resolve_anchor({
+      win = win,
+      range = { 1, 0, 1, last_col },
+    })
+    assert_eq(anchor.top, first_row, 'anchor top is the first screen row of the line')
+    assert_eq(anchor.bottom, last_row, 'anchor bottom covers the last wrapped segment')
+    assert_true(anchor.bottom > first_row)
+  end)
+
+  cleanup()
+  assert_true(ok, tostring(err))
+end)
+
+test('window.open_or_update anchors to a formula range around the cursor line', function()
+  window.close()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local lines = {}
+  for i = 1, 40 do
+    lines[i] = 'filler ' .. i
+  end
+  lines[35] = 'Text $a+b$ end'
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_win_set_cursor(0, { 35, 10 })
+
+  local cursor_sp = vim.fn.screenpos(0, 35, 1).row
+  assert_true(cursor_sp > 2, 'formula line is far enough down the screen')
+
+  -- Treesitter range is 0-indexed: line 35 -> row 34, columns 5..10
+  local above = window.open_or_update({
+    width = 8,
+    height = 2,
+    border = 'none',
+    position = 'formula-above',
+    range = { 34, 5, 34, 10 },
+    win = 0,
+  })
+  assert_true(above ~= nil, 'float opened for the anchored frame')
+  assert_eq(above.layout.placement, 'above')
+  assert_true(above.layout.from_anchor, 'range produced a real anchor band')
+  local cfg_above = vim.api.nvim_win_get_config(above.winid)
+  assert_true(cfg_above.row + cfg_above.height <= cursor_sp - 1, 'float sits entirely above the formula line')
+
+  -- Small buffer: a formula on line 1 has no room above, so formula-below applies
+  local buf2 = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf2, 0, -1, false, { '$a+b$ here', 'second', 'third' })
+  vim.api.nvim_win_set_buf(0, buf2)
+  vim.api.nvim_win_set_cursor(0, { 1, 3 })
+  local below = window.open_or_update({
+    width = 8,
+    height = 2,
+    border = 'none',
+    position = 'formula-below',
+    range = { 0, 0, 0, 5 },
+    win = 0,
+  })
+  assert_true(below ~= nil)
+  assert_eq(below.layout.placement, 'below')
+  local cfg_below = vim.api.nvim_win_get_config(below.winid)
+  assert_eq(cfg_below.row, 1, 'float starts on the row just below the formula line')
+  assert_true(cfg_below.row + cfg_below.height <= vim.o.lines - vim.o.cmdheight, 'float stays on screen')
+
+  window.close()
+  vim.api.nvim_buf_delete(buf, { force = true })
+  vim.api.nvim_buf_delete(buf2, { force = true })
+end)
+
+-- ---------------------------------------------------------------------------
 -- 6. End-to-end plugin guard + init.render_expr + frame preservation
 -- ---------------------------------------------------------------------------
 test('plugin/mathpeek.lua guards < 0.13 and registers commands on 0.13', function()
@@ -1276,6 +1758,7 @@ test('init.render_expr forwards to the controller state machine and seq guard', 
       modes = { 'n', 'i' },
       debounce_ms = 35,
       scale = 1.0,
+      oversample = 2.0,
       max_size = { 80, 24 },
       border = 'rounded',
       cache_size = 64,
@@ -1326,8 +1809,10 @@ test('init.render_expr forwards to the controller state machine and seq guard', 
   end, 5)
   assert_true(ok2, 'second manual render succeeded')
   assert_true(type(res2) == 'table' and res2.img_id ~= nil, 'on_done receives the applied image info')
-  assert_eq(res2.width_cells, 8, 'on_done reports cell-aligned width')
-  assert_eq(res2.height_cells, 2, 'on_done reports cell-aligned height')
+  -- The fake PNG is 80x40 px; with oversample 2.0 the effective cell is 20x40 px,
+  -- so the display size is 4x1 terminal cells (the PNG keeps 2x pixels per cell).
+  assert_eq(res2.width_cells, 4, 'on_done reports cell-aligned width')
+  assert_eq(res2.height_cells, 1, 'on_done reports cell-aligned height')
   local _, info2 = controller.get_state()
   assert_eq(info2.seq, 2, 'seq advanced for the second manual render')
 

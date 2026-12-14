@@ -662,6 +662,95 @@ test('install detects platforms, verifies SHA-256 on binary files, and falls bac
   assert_true(ok_run, tostring(run_err))
 end)
 
+test('install from_source moves the built daemon into bin/ and prunes daemon/target', function()
+  local tmp_dir = ROOT .. '/.tmp-test-install-src'
+  vim.fn.delete(tmp_dir, 'rf')
+  vim.fn.mkdir(tmp_dir .. '/daemon', 'p')
+  local ct = assert(io.open(tmp_dir .. '/daemon/Cargo.toml', 'w'))
+  ct:write('[package]\nname = "mathpeek-daemon"\nversion = "0.1.0"\n')
+  ct:close()
+
+  local payload = 'ELF\0fake-daemon-binary\0'
+  local dest = tmp_dir .. '/bin/mathpeek-daemon'
+
+  -- Fake `cargo build`: writes the release binary plus build junk that must be pruned.
+  local cargo_calls = {}
+  local function fake_cargo(cmd, sys_opts, on_exit)
+    local rel_dir = tmp_dir .. '/daemon/target/release'
+    vim.fn.mkdir(rel_dir, 'p')
+    local f = assert(io.open(rel_dir .. '/mathpeek-daemon', 'wb'))
+    f:write(payload)
+    f:close()
+    vim.fn.mkdir(tmp_dir .. '/daemon/target/debug/deps', 'p')
+    local junk = assert(io.open(tmp_dir .. '/daemon/target/debug/deps/junk.o', 'wb'))
+    junk:write('junk')
+    junk:close()
+    table.insert(cargo_calls, { cmd = cmd, cwd = sys_opts.cwd })
+    on_exit({ code = 0, stdout = 'Finished release', stderr = '' })
+  end
+
+  local function run_install()
+    local done, res = nil, nil
+    install.install({
+      root = tmp_dir,
+      from_source = true,
+      system_fn = fake_cargo,
+    }, function(ok, r)
+      done, res = ok, r
+    end)
+    vim.wait(500, function()
+      return done ~= nil
+    end, 5)
+    return done, res
+  end
+
+  local ok_run, run_err = pcall(function()
+    local done, res = run_install()
+    assert_true(done, 'from_source install succeeded: ' .. tostring(res))
+    assert_eq(res.method, 'cargo')
+    assert_eq(res.path, dest, 'installed next to the release download layout')
+    assert_eq(#cargo_calls, 1, 'exactly one cargo invocation')
+    assert_eq(table.concat(cargo_calls[1].cmd, ' '), 'cargo build --release --locked')
+    assert_eq(cargo_calls[1].cwd, tmp_dir .. '/daemon')
+    assert_true(vim.uv.fs_stat(dest) ~= nil, 'bin/mathpeek-daemon exists')
+    local f = assert(io.open(dest, 'rb'))
+    local got = f:read('*a')
+    f:close()
+    assert_eq(got, payload, 'artifact content preserved through the move')
+    assert_nil(vim.uv.fs_stat(tmp_dir .. '/daemon/target'), 'daemon/target pruned')
+
+    if not (vim.uv.os_uname().sysname or ''):lower():find('windows', 1, true) then
+      local st = vim.uv.fs_stat(dest)
+      assert_true(st ~= nil)
+      assert_eq(bit.band(st.mode, tonumber('777', 8)), tonumber('755', 8), 'binary is executable')
+    end
+
+    -- Cross-device rename fallback: copy + remove still installs the binary.
+    os.remove(dest)
+    local orig_rename = vim.uv.fs_rename
+    vim.uv.fs_rename = function()
+      return nil, 'EXDEV: cross-device link'
+    end
+    local ok_fb, fb_res = nil, nil
+    local ok_run_fb = pcall(function()
+      ok_fb, fb_res = run_install()
+    end)
+    vim.uv.fs_rename = orig_rename
+    assert_true(ok_run_fb, 'copy fallback did not raise')
+    assert_true(ok_fb, 'from_source install succeeded via copy: ' .. tostring(fb_res))
+    assert_eq(fb_res.path, dest)
+    assert_true(vim.uv.fs_stat(dest) ~= nil, 'binary installed by the copy fallback')
+    assert_nil(
+      vim.uv.fs_stat(tmp_dir .. '/daemon/target/release/mathpeek-daemon'),
+      'source artifact removed after copying'
+    )
+    assert_nil(vim.uv.fs_stat(tmp_dir .. '/daemon/target'), 'daemon/target pruned on the copy path')
+  end)
+
+  vim.fn.delete(tmp_dir, 'rf')
+  assert_true(ok_run, tostring(run_err))
+end)
+
 -- ---------------------------------------------------------------------------
 -- 5. :checkhealth mathpeek
 -- ---------------------------------------------------------------------------
@@ -745,7 +834,327 @@ test('health.check reports Neovim version, img/tty, cell size, parsers, daemon p
 end)
 
 -- ---------------------------------------------------------------------------
--- 6. Global variable leak check
+-- 6. Real cell measurement state (CSI 16 t) and health reporting
+-- ---------------------------------------------------------------------------
+-- Shared `:checkhealth mathpeek` collector for the cell-measurement tests.
+local function health_dump(cfg)
+  local reports = {}
+  local mock_health = {
+    start = function(msg)
+      table.insert(reports, 'start:' .. msg)
+    end,
+    ok = function(msg)
+      table.insert(reports, 'ok:' .. msg)
+    end,
+    warn = function(msg)
+      table.insert(reports, 'warn:' .. msg)
+    end,
+    error = function(msg)
+      table.insert(reports, 'error:' .. msg)
+    end,
+    info = function(msg)
+      table.insert(reports, 'info:' .. msg)
+    end,
+  }
+  health.check({
+    health = mock_health,
+    config = cfg,
+    ts_check_fn = function()
+      return true
+    end,
+    probe_fn = function()
+      return { ok = true, protocol = 1, version = '0.1.0' }
+    end,
+    texlab_status = { disabled = true },
+  })
+  return table.concat(reports, '\n')
+end
+
+test('measure.is_measured only reports a real CSI 16 t result', function()
+  measure._reset()
+  assert_eq(measure.is_measured(), false, 'nothing measured yet')
+  assert_eq(measure.get_cell_px({ 10, 20 })[1], 10, 'fallback reported while unmeasured')
+
+  -- Fake terminal answering CSI 16 t: ESC [ 6 ; <height> ; <width> t
+  local measured = nil
+  measure.measure_cell_px({
+    tty = {
+      request = function(_payload, _opts, cb)
+        cb(nil, '\027[6;22;11t')
+      end,
+    },
+    timeout = 50,
+    default_cell_px = { 10, 20 },
+  }, function(px)
+    measured = px
+  end)
+  vim.wait(500, function()
+    return measured ~= nil
+  end, 5)
+  assert_true(measured ~= nil, 'measurement callback fired')
+  assert_eq(measured[1], 11)
+  assert_eq(measured[2], 22)
+  assert_eq(measure.is_measured(), true, 'real measurement recorded')
+
+  -- An unparseable answer must fall back without claiming a measurement
+  measure._reset()
+  local fallback_px = nil
+  measure.measure_cell_px({
+    tty = {
+      request = function(_payload, _opts, cb)
+        cb(nil, 'not-a-csi-response')
+      end,
+    },
+    timeout = 50,
+    default_cell_px = { 12, 24 },
+  }, function(px)
+    fallback_px = px
+  end)
+  vim.wait(500, function()
+    return fallback_px ~= nil
+  end, 5)
+  assert_true(fallback_px ~= nil)
+  assert_eq(fallback_px[1], 12)
+  assert_eq(fallback_px[2], 24)
+  assert_eq(measure.is_measured(), false, 'fallback is not a measurement')
+
+  measure._reset()
+  assert_eq(measure.is_measured(), false, '_reset clears the measured flag')
+end)
+
+test('measure rejects a CSI 16 t timeout and a raising request as unmeasured', function()
+  local orig_ui = vim.ui
+  vim.ui = { img = { set = function() end, del = function() end } }
+  local cfg = vim.tbl_extend('force', mathpeek.defaults, { default_cell_px = { 10, 20 } })
+
+  -- 1. A terminal that never answers: the safety-net timer settles the request.
+  measure._reset()
+  local timeout_px = nil
+  measure.measure_cell_px({
+    tty = { request = function() end },
+    timeout = 20,
+    default_cell_px = { 10, 20 },
+  }, function(px)
+    timeout_px = px
+  end)
+  vim.wait(1000, function()
+    return timeout_px ~= nil
+  end, 5)
+  assert_true(timeout_px ~= nil, 'timeout still delivers a cell size to callers')
+  assert_eq(timeout_px[1], 10)
+  assert_eq(timeout_px[2], 20)
+  assert_eq(measure.is_measured(), false, 'a CSI 16 t timeout must not count as a measurement')
+  assert_eq(measure.get_cell_px(nil)[1], 10, 'fallback stays active after a timeout')
+
+  local after_timeout = health_dump(cfg)
+  assert_true(
+    after_timeout:find('warn:Cell pixel size not measured yet', 1, true) ~= nil,
+    'health warns about the fallback after a timeout'
+  )
+  assert_nil(
+    after_timeout:find('Cell pixel size measured from the terminal', 1, true),
+    'timeout must not be reported as a measurement'
+  )
+
+  -- 2. vim.tty.request raises: nothing was measured either.
+  measure._reset()
+  local error_px = nil
+  measure.measure_cell_px({
+    tty = {
+      request = function()
+        error('boom')
+      end,
+    },
+    timeout = 20,
+    default_cell_px = { 12, 24 },
+  }, function(px)
+    error_px = px
+  end)
+  vim.wait(1000, function()
+    return error_px ~= nil
+  end, 5)
+  assert_true(error_px ~= nil, 'a raising request still delivers a cell size')
+  assert_eq(error_px[1], 12)
+  assert_eq(error_px[2], 24)
+  assert_eq(measure.is_measured(), false, 'a raising tty.request must not count as a measurement')
+
+  local after_error = health_dump(vim.tbl_extend('force', mathpeek.defaults, { default_cell_px = { 12, 24 } }))
+  assert_true(
+    after_error:find('warn:Cell pixel size not measured yet', 1, true) ~= nil,
+    'health warns about the fallback after a request error'
+  )
+  assert_true(after_error:find('info:Current cell pixel size: 12x24 px', 1, true) ~= nil)
+  assert_nil(
+    after_error:find('Cell pixel size measured from the terminal', 1, true),
+    'request error must not be reported as a measurement'
+  )
+
+  -- 3. A genuine answer right afterwards must flip the flag back to measured.
+  measure._reset()
+  local good_px = nil
+  measure.measure_cell_px({
+    tty = {
+      request = function(_payload, _opts, cb)
+        cb(nil, '\027[6;22;11t')
+      end,
+    },
+    timeout = 50,
+    default_cell_px = { 10, 20 },
+  }, function(px)
+    good_px = px
+  end)
+  vim.wait(1000, function()
+    return good_px ~= nil
+  end, 5)
+  assert_true(good_px ~= nil)
+  assert_eq(measure.is_measured(), true, 'a real CSI 16 t answer is still recorded as measured')
+
+  measure._reset()
+  vim.ui = orig_ui
+end)
+
+test('measure drops a late CSI 16 t answer from a superseded generation', function()
+  -- 1. refresh() supersedes an in-flight request (e.g. VimResized)
+  measure._reset()
+  local stale_cb = nil
+  measure.measure_cell_px({
+    tty = {
+      request = function(_payload, _opts, cb)
+        stale_cb = cb
+      end,
+    },
+    timeout = 1000,
+    default_cell_px = { 10, 20 },
+  }, function() end)
+  assert_true(stale_cb ~= nil, 'in-flight request captured')
+
+  local refreshed = nil
+  measure.refresh({
+    tty = {
+      request = function(_payload, _opts, cb)
+        cb(nil, '\027[6;44;22t')
+      end,
+    },
+    timeout = 50,
+    default_cell_px = { 10, 20 },
+  }, function(px)
+    refreshed = px
+  end)
+  vim.wait(1000, function()
+    return refreshed ~= nil
+  end, 5)
+  assert_true(refreshed ~= nil, 'the fresh measurement settles despite the in-flight one')
+  assert_eq(refreshed[1], 22)
+  assert_eq(refreshed[2], 44)
+  assert_eq(measure.is_measured(), true)
+
+  -- The superseded request finally answers with different pixels: it must be dropped.
+  stale_cb(nil, '\027[6;20;10t')
+  vim.wait(50, function()
+    return false
+  end, 5)
+  assert_eq(measure.get_cell_px(nil)[1], 22, 'stale answer did not overwrite the newer measurement')
+  assert_eq(measure.get_cell_px(nil)[2], 44)
+  assert_eq(measure.is_measured(), true)
+
+  -- 2. _reset() supersedes as well
+  measure._reset()
+  local late_cb = nil
+  measure.measure_cell_px({
+    tty = {
+      request = function(_payload, _opts, cb)
+        late_cb = cb
+      end,
+    },
+    timeout = 1000,
+    default_cell_px = { 10, 20 },
+  }, function() end)
+  assert_true(late_cb ~= nil)
+  measure._reset()
+  assert_eq(measure.is_measured(), false)
+  late_cb(nil, '\027[6;20;10t')
+  vim.wait(50, function()
+    return false
+  end, 5)
+  assert_eq(measure.is_measured(), false, 'late answer after _reset is dropped')
+  assert_eq(measure.get_cell_px({ 10, 20 })[1], 10, 'fallback still reported')
+
+  -- 3. A superseded generation must not leave the module stuck in `measuring`
+  measure._reset()
+  measure.measure_cell_px({
+    tty = { request = function() end },
+    timeout = 1000,
+  }, function() end)
+  local fresh = nil
+  measure.refresh({
+    tty = {
+      request = function(_payload, _opts, cb)
+        cb(nil, '\027[6;26;13t')
+      end,
+    },
+    timeout = 50,
+    default_cell_px = { 10, 20 },
+  }, function(px)
+    fresh = px
+  end)
+  vim.wait(1000, function()
+    return fresh ~= nil
+  end, 5)
+  assert_true(fresh ~= nil, 'a new measurement can start after a superseded one')
+  assert_eq(fresh[1], 13)
+  assert_eq(fresh[2], 26)
+  assert_eq(measure.is_measured(), true)
+
+  measure._reset()
+end)
+
+test('health.check distinguishes a measured cell size from the unmeasured fallback', function()
+  local orig_ui = vim.ui
+  vim.ui = { img = { set = function() end, del = function() end } }
+  local cfg = vim.tbl_extend('force', mathpeek.defaults, { default_cell_px = { 10, 20 } })
+
+  -- 1. Never measured: report the fallback value and say so explicitly
+  measure._reset()
+  local unmeasured = health_dump(cfg)
+  assert_true(unmeasured:find('info:Current cell pixel size: 10x20 px', 1, true) ~= nil)
+  assert_true(unmeasured:find('not measured yet', 1, true) ~= nil, 'unmeasured state reported')
+  assert_true(
+    unmeasured:find('warn:Cell pixel size not measured yet', 1, true) ~= nil,
+    'unmeasured state is a warning, not a success'
+  )
+  assert_nil(
+    unmeasured:find('Cell pixel size measured from the terminal', 1, true),
+    'measured success line absent while unmeasured'
+  )
+
+  -- 2. Measured from the terminal: report the real value and the ok line
+  local cell = nil
+  measure.measure_cell_px({
+    tty = {
+      request = function(_payload, _opts, cb)
+        cb(nil, '\027[6;22;11t')
+      end,
+    },
+    timeout = 50,
+    default_cell_px = { 10, 20 },
+  }, function(px)
+    cell = px
+  end)
+  vim.wait(500, function()
+    return cell ~= nil
+  end, 5)
+  assert_eq(measure.is_measured(), true)
+  local measured = health_dump(cfg)
+  assert_true(measured:find('info:Current cell pixel size: 11x22 px', 1, true) ~= nil)
+  assert_true(measured:find('ok:Cell pixel size measured from the terminal', 1, true) ~= nil)
+  assert_nil(measured:find('not measured yet', 1, true), 'no unmeasured warning once measured')
+
+  measure._reset()
+  vim.ui = orig_ui
+end)
+
+-- ---------------------------------------------------------------------------
+-- 7. Global variable leak check
 -- ---------------------------------------------------------------------------
 test('no unexpected global variables leaked by Phase 3 modules', function()
   local allowed = {

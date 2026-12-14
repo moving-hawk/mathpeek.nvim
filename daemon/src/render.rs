@@ -15,6 +15,12 @@ const EVICT_MAX_AGE: usize = 10;
 /// Relative shave applied to a downscale factor so renderer rounding (nearest or up)
 /// cannot push the raster one pixel past its cell-aligned budget.
 const SCALE_SAFETY_EPSILON: f64 = 1e-9;
+/// Absolute slack applied when deciding whether a raster must be downscaled. `typst_render`
+/// rasterizes in `f32` and rounds to nearest, so a page whose natural size sits exactly on
+/// the cell-aligned budget can still come out one pixel wider/taller and overflow the canvas
+/// asserted further down. Scaling a hair early costs no visible detail and keeps that
+/// invariant safe.
+const LIMIT_TRIGGER_EPSILON: f64 = 1e-6;
 
 pub struct Renderer {
     shared: SharedAssets,
@@ -82,7 +88,7 @@ impl Renderer {
         let limit_h = cell_aligned_limit(max_h, cell_h);
 
         let mut effective_px_per_pt = req.style.px_per_pt;
-        if nat_w > limit_w as f64 || nat_h > limit_h as f64 {
+        if exceeds_pixel_budget(nat_w, limit_w) || exceeds_pixel_budget(nat_h, limit_h) {
             let scale_w = limit_w as f64 / nat_w.max(f64::MIN_POSITIVE);
             let scale_h = limit_h as f64 / nat_h.max(f64::MIN_POSITIVE);
             effective_px_per_pt *= scale_w.min(scale_h) * (1.0 - SCALE_SAFETY_EPSILON);
@@ -107,25 +113,7 @@ impl Renderer {
             "aligned height {aligned_h} exceeds cell-aligned budget {limit_h}"
         );
 
-        let final_pixmap = if pixmap.width() == aligned_w && pixmap.height() == aligned_h {
-            pixmap
-        } else {
-            let mut canvas = Pixmap::new(aligned_w, aligned_h).ok_or_else(|| {
-                (
-                    ErrorKind::Compile,
-                    format!("failed to allocate {aligned_w}x{aligned_h} pixmap"),
-                )
-            })?;
-            canvas.draw_pixmap(
-                0,
-                0,
-                pixmap.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
-            canvas
-        };
+        let final_pixmap = place_on_cell_canvas(pixmap, aligned_w, aligned_h)?;
 
         let png_bytes = final_pixmap
             .encode_png()
@@ -307,6 +295,50 @@ fn cell_aligned_limit(max_px: u32, cell_px: u32) -> u32 {
     (max_px / cell_px).max(1) * cell_px
 }
 
+/// Whether a raster of natural size `nat` would burst the `limit` pixel budget.
+///
+/// The comparison carries `LIMIT_TRIGGER_EPSILON` of slack, so the exact `nat == limit`
+/// boundary already counts as overflow; see `LIMIT_TRIGGER_EPSILON` for why.
+fn exceeds_pixel_budget(nat: f64, limit: u32) -> bool {
+    nat > limit as f64 - LIMIT_TRIGGER_EPSILON
+}
+
+/// Paints `pixmap` centered inside a transparent `aligned_w` × `aligned_h` cell canvas.
+///
+/// `aligned_*` always come from `align_up(raw_*, cell_*)`, so they are whole-cell multiples
+/// that are at least the raster size. Splitting the leftover padding in half keeps the
+/// glyphs centered in the cell grid instead of hugging the top-left corner; when the
+/// padding is odd the extra pixel falls on the right/bottom edge.
+fn place_on_cell_canvas(
+    pixmap: Pixmap,
+    aligned_w: u32,
+    aligned_h: u32,
+) -> Result<Pixmap, (ErrorKind, String)> {
+    let raw_w = pixmap.width();
+    let raw_h = pixmap.height();
+    if raw_w == aligned_w && raw_h == aligned_h {
+        return Ok(pixmap);
+    }
+
+    let mut canvas = Pixmap::new(aligned_w, aligned_h).ok_or_else(|| {
+        (
+            ErrorKind::Compile,
+            format!("failed to allocate {aligned_w}x{aligned_h} pixmap"),
+        )
+    })?;
+    let offset_x = ((aligned_w - raw_w) / 2) as i32;
+    let offset_y = ((aligned_h - raw_h) / 2) as i32;
+    canvas.draw_pixmap(
+        offset_x,
+        offset_y,
+        pixmap.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    Ok(canvas)
+}
+
 /// Validates and normalizes `#RGB`, `#RRGGBB`, or `#RRGGBBAA` to `#RRGGBB` / `#RRGGBBAA`.
 fn normalize_hex_color(raw: &str) -> Option<String> {
     let hex = raw.strip_prefix('#')?;
@@ -332,6 +364,7 @@ fn normalize_hex_color(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::protocol::RenderStyle;
+    use tiny_skia::PremultipliedColorU8;
 
     fn default_style() -> RenderStyle {
         RenderStyle {
@@ -352,6 +385,32 @@ mod tests {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
         (w, h, bytes)
+    }
+
+    fn render_decoded(renderer: &mut Renderer, req: &RenderRequest) -> (Pixmap, u32, u32) {
+        let (png_b64, w, h) = renderer.render(req).expect("render succeeds");
+        let (ihdr_w, ihdr_h, png_bytes) = decode_png_dims(&png_b64);
+        assert_eq!((w, h), (ihdr_w, ihdr_h), "reported size matches IHDR");
+        let pixmap = Pixmap::decode_png(&png_bytes).expect("tiny-skia decodes PNG");
+        assert_eq!((pixmap.width(), pixmap.height()), (w, h));
+        (pixmap, w, h)
+    }
+
+    /// Inclusive `(x0, y0, x1, y1)` bounding box of every non-transparent pixel.
+    fn ink_bbox(pixmap: &Pixmap) -> (u32, u32, u32, u32) {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for y in 0..pixmap.height() {
+            for x in 0..pixmap.width() {
+                if alpha_at(pixmap, x, y) > 0 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        assert!(x0 != u32::MAX, "rendered image has no visible pixels");
+        (x0, y0, x1, y1)
     }
 
     #[test]
@@ -572,6 +631,165 @@ mod tests {
         );
     }
 
+    /// Marks the top-left and bottom-right pixel of a fresh pixmap so placements are
+    /// observable without depending on any renderer output.
+    fn corner_marked_pixmap(w: u32, h: u32) -> Pixmap {
+        let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+        let marker = PremultipliedColorU8::from_rgba(255, 0, 0, 255).expect("valid rgba");
+        for (x, y) in [(0u32, 0u32), (w - 1, h - 1)] {
+            pixmap.pixels_mut()[(y * w + x) as usize] = marker;
+        }
+        pixmap
+    }
+
+    fn alpha_at(pixmap: &Pixmap, x: u32, y: u32) -> u8 {
+        pixmap.pixel(x, y).expect("pixel in bounds").alpha()
+    }
+
+    #[test]
+    fn place_on_cell_canvas_centers_even_padding() {
+        let canvas = place_on_cell_canvas(corner_marked_pixmap(36, 20), 40, 40).unwrap();
+        assert_eq!((canvas.width(), canvas.height()), (40, 40));
+        // Padding of 4px horizontally and 20px vertically splits 2/4 and 10/10.
+        assert_eq!(
+            alpha_at(&canvas, 0, 0),
+            0,
+            "canvas corner stays transparent"
+        );
+        assert_eq!(alpha_at(&canvas, 1, 10), 0, "left padding is untouched");
+        assert_eq!(
+            alpha_at(&canvas, 2, 10),
+            255,
+            "raw top-left lands at (2, 10)"
+        );
+        assert_eq!(
+            alpha_at(&canvas, 37, 29),
+            255,
+            "raw bottom-right lands at (37, 29)"
+        );
+        assert_eq!(alpha_at(&canvas, 38, 29), 0, "right padding is untouched");
+        assert_eq!(
+            alpha_at(&canvas, 39, 39),
+            0,
+            "canvas corner stays transparent"
+        );
+    }
+
+    #[test]
+    fn place_on_cell_canvas_puts_odd_padding_on_the_far_edge() {
+        let canvas = place_on_cell_canvas(corner_marked_pixmap(35, 21), 40, 40).unwrap();
+        assert_eq!((canvas.width(), canvas.height()), (40, 40));
+        // 5px of horizontal and 19px of vertical padding: the extra pixel goes right/bottom.
+        assert_eq!(alpha_at(&canvas, 2, 9), 255, "raw top-left lands at (2, 9)");
+        assert_eq!(
+            alpha_at(&canvas, 36, 29),
+            255,
+            "raw bottom-right lands at (36, 29)"
+        );
+        assert_eq!(alpha_at(&canvas, 0, 0), 0, "no top-left hugging");
+        assert_eq!(
+            alpha_at(&canvas, 1, 9),
+            0,
+            "left padding is the smaller half"
+        );
+        assert_eq!(
+            alpha_at(&canvas, 37, 29),
+            0,
+            "right padding is the larger half"
+        );
+        assert_eq!(
+            alpha_at(&canvas, 39, 39),
+            0,
+            "canvas corner stays transparent"
+        );
+        assert_eq!(
+            canvas.pixels().iter().filter(|p| p.alpha() > 0).count(),
+            2,
+            "exactly the two markers survive the blit"
+        );
+    }
+
+    #[test]
+    fn place_on_cell_canvas_is_identity_when_already_aligned() {
+        let canvas = place_on_cell_canvas(corner_marked_pixmap(40, 40), 40, 40).unwrap();
+        assert_eq!((canvas.width(), canvas.height()), (40, 40));
+        assert_eq!(
+            alpha_at(&canvas, 0, 0),
+            255,
+            "already-aligned raster is reused as-is"
+        );
+        assert_eq!(
+            alpha_at(&canvas, 39, 39),
+            255,
+            "already-aligned raster is reused as-is"
+        );
+    }
+
+    #[test]
+    fn rendered_image_is_centered_inside_the_cell_canvas() {
+        // A `1x1` cell makes alignment the identity (`align_up(v, 1) == v`), so the same
+        // request rendered that way exposes the raw raster. Comparing the ink bounding
+        // boxes of both renders pins the exact shift applied inside the cell canvas:
+        // centering moves the ink by half the leftover padding, top-left placement moves
+        // it by nothing.
+        let mut renderer = Renderer::new();
+        let source = r"\frac{a}{b + c} + \sqrt{x}".to_string();
+        let request = |cell_px: [u32; 2]| RenderRequest {
+            id: 58,
+            lang: Lang::Latex,
+            display: true,
+            source: source.clone(),
+            preamble: None,
+            root: None,
+            style: RenderStyle {
+                fg: "#cdd6f4".to_string(),
+                px_per_pt: 2.6,
+                cell_px,
+                max_px: [900, 420],
+            },
+        };
+
+        let (aligned, w, h) = render_decoded(&mut renderer, &request([10, 20]));
+        let (raw, raw_w, raw_h) = render_decoded(&mut renderer, &request([1, 1]));
+
+        // Canvas contract: whole-cell multiple of the requested cell and within max_px.
+        assert_eq!(w % 10, 0, "aligned width {w} must be a multiple of cell_w");
+        assert_eq!(h % 20, 0, "aligned height {h} must be a multiple of cell_h");
+        assert!(
+            w <= 900 && h <= 420,
+            "canvas {w}x{h} must stay within max_px [900, 420]"
+        );
+        assert!(
+            w >= raw_w && h >= raw_h,
+            "canvas {w}x{h} must cover the raw raster {raw_w}x{raw_h}"
+        );
+
+        let offset_x = (w - raw_w) / 2;
+        let offset_y = (h - raw_h) / 2;
+        assert!(
+            offset_x > 0 || offset_y > 0,
+            "fixture needs real padding: raw {raw_w}x{raw_h} vs canvas {w}x{h}"
+        );
+
+        let (ax0, ay0, ax1, ay1) = ink_bbox(&aligned);
+        let (bx0, by0, bx1, by1) = ink_bbox(&raw);
+        assert_eq!(
+            (ax0, ay0),
+            (bx0 + offset_x, by0 + offset_y),
+            "ink must sit half the leftover padding away from the top-left corner"
+        );
+        assert_eq!(
+            (ax1 - ax0, ay1 - ay0),
+            (bx1 - bx0, by1 - by0),
+            "blitting must not rescale the raster"
+        );
+        assert_ne!(
+            (ax0, ay0),
+            (bx0, by0),
+            "centered ink must not stay flush against the top-left corner"
+        );
+    }
+
     #[test]
     fn cell_aligned_limit_floors_to_whole_cells() {
         assert_eq!(cell_aligned_limit(900, 10), 900);
@@ -580,6 +798,23 @@ mod tests {
         assert_eq!(cell_aligned_limit(65, 20), 60);
         assert_eq!(cell_aligned_limit(10, 10), 10);
         assert_eq!(cell_aligned_limit(5, 10), 10, "at least one cell");
+    }
+
+    #[test]
+    fn scale_trigger_covers_the_exact_budget_boundary() {
+        // `nat == limit` must scale: `typst_render` rounds in `f32` and may emit one more
+        // pixel, which would otherwise trip the aligned-canvas debug assertions.
+        assert!(exceeds_pixel_budget(900.0, 900), "nat == limit must scale");
+        assert!(
+            exceeds_pixel_budget(900.0 + 1e-9, 900),
+            "float noise above limit must scale"
+        );
+        assert!(exceeds_pixel_budget(901.0, 900));
+        assert!(
+            !exceeds_pixel_budget(899.0, 900),
+            "below the limit stays untouched"
+        );
+        assert!(!exceeds_pixel_budget(0.0, 1));
     }
 
     #[test]

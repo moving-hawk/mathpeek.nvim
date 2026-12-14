@@ -64,7 +64,8 @@ local function make_buf(ft, lines)
   return buf
 end
 
-local function setup_e2e_harness()
+local function setup_e2e_harness(extra)
+  extra = extra or {}
   window.close()
   img._reset()
   measure._reset()
@@ -108,7 +109,7 @@ local function setup_e2e_harness()
     end)
   end
 
-  local cfg = mathpeek.setup({
+  local cfg = mathpeek.setup(vim.tbl_extend('force', {
     enabled = false,
     filetypes = { 'markdown', 'tex', 'plaintex', 'latex', 'typst' },
     modes = { 'n', 'i' },
@@ -125,7 +126,7 @@ local function setup_e2e_harness()
       timeout_ms = 5000,
     },
     default_cell_px = { 10, 20 },
-  })
+  }, extra))
 
   controller._reset({
     pumvisible_fn = function()
@@ -368,6 +369,55 @@ test('controller full pipeline on .tex and .typ buffers with LRU cache hit and S
   controller.disable()
   vim.api.nvim_buf_delete(tex_buf, { force = true })
   vim.api.nvim_buf_delete(typ_buf, { force = true })
+end)
+
+test('oversample supersamples the raster while keeping the display cell footprint', function()
+  local results = {}
+  for _, oversample in ipairs({ 1.0, 2.0 }) do
+    rpc._reset({ timeout_ms = 5000 })
+    local h = setup_e2e_harness({ oversample = oversample, position = 'cursor-above' })
+    rpc.render = h.spy_rpc_render
+
+    local done, ok_render, res = false, nil, nil
+    mathpeek.render_expr('\\frac{a}{b}', {
+      lang = 'latex',
+      display = true,
+      cursor_row = 8,
+      cursor_col = 10,
+      on_done = function(ok, r)
+        done, ok_render, res = true, ok, r
+      end,
+    })
+    local waited = vim.wait(5000, function()
+      return done
+    end, 10)
+    assert_true(waited, 'render completed at oversample ' .. tostring(oversample))
+    assert_true(ok_render, 'render succeeded at oversample ' .. tostring(oversample) .. ': ' .. vim.inspect(res))
+    results[oversample] = res
+
+    h.restore_rpc()
+    mathpeek.hide()
+  end
+
+  local plain, hi = results[1.0], results[2.0]
+  -- Same visual size: the terminal cell footprint must not depend on oversample.
+  assert_true(
+    math.abs(hi.width_cells - plain.width_cells) <= 1,
+    string.format('display width preserved: %d vs %d cells', plain.width_cells, hi.width_cells)
+  )
+  assert_true(
+    math.abs(hi.height_cells - plain.height_cells) <= 1,
+    string.format('display height preserved: %d vs %d cells', plain.height_cells, hi.height_cells)
+  )
+  -- More raster pixels behind the same display area: this is what buys the sharpness.
+  assert_true(
+    hi.width_px >= plain.width_px * 3 / 2,
+    string.format('oversample 2.0 renders more pixels: %d vs %d px', plain.width_px, hi.width_px)
+  )
+  assert_true(
+    hi.height_px >= plain.height_px * 3 / 2,
+    string.format('oversample 2.0 renders more pixels: %d vs %d px', plain.height_px, hi.height_px)
+  )
 end)
 
 test('rpc.shutdown() cleanly exits mathpeek-daemon with no leftover process', function()
