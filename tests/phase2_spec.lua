@@ -923,6 +923,65 @@ test('controller tightens the render budget to the space the float can use', fun
   h.teardown()
 end)
 
+test('controller sizes the render budget against the formula block outside space', function()
+  local orig_lines = vim.o.lines
+  vim.o.lines = 10
+
+  local h = setup_controller_harness({ config = { position = 'formula-above', oversample = 2.0 } })
+  local buf = make_buf('markdown', {
+    'head',
+    '$$',
+    'x',
+    'y',
+    'z',
+    '$$',
+    'tail',
+  })
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.api.nvim_win_set_cursor(0, { 4, 0 })
+
+  local orig_available = window.available_cells
+  local seen = nil
+  window.available_cells = function(cell_opts)
+    seen = { position = cell_opts.position, anchor_range = cell_opts.anchor_range }
+    return orig_available(cell_opts)
+  end
+
+  local ok, err = pcall(function()
+    controller.enable()
+    vim.wait(200, function()
+      return controller.get_state() == 'Shown'
+    end, 5)
+    assert_eq(controller.get_state(), 'Shown')
+
+    -- The controller must size the render against the formula block's outside
+    -- space, so it has to pass both the position and the formula range.
+    assert_eq(seen.position, 'formula-above', 'position forwarded to available_cells')
+    assert_true(type(seen.anchor_range) == 'table', 'formula range forwarded as anchor_range')
+    assert_eq(seen.anchor_range[1], 1, '0-indexed start line of the $$ block')
+    assert_eq(seen.anchor_range[3], 5, '0-indexed end line of the $$ block')
+
+    -- 9 usable rows, block on screen rows 2..6: 3 rows below it (2 border rows
+    -- reserved) and only 1 row above it. The budget follows the 3-row outside
+    -- strip, i.e. 1 content row, not the 3 rows the cursor side would allow.
+    assert_eq(h.rpc_calls[1].style.max_px[2], 1 * 40, 'height budget follows the outside space')
+    assert_eq(h.rpc_calls[1].style.max_px[1], 78 * 20, 'width budget unchanged')
+
+    local cfg = vim.api.nvim_win_get_config(window.winid())
+    assert_true(cfg.row >= 6, 'float starts at or below the block bottom row')
+    assert_true(cfg.row + cfg.height + 2 <= 9, 'float stays on screen')
+  end)
+
+  window.available_cells = orig_available
+  controller.hide()
+  h.teardown()
+  vim.o.lines = orig_lines
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+  assert_true(ok, tostring(err))
+end)
+
 test('controller position=formula-above anchors the float above the formula block', function()
   local buf = make_buf('tex', { 'line one', 'line two', 'line three', '$a+b$ here', 'line five' })
   local formula_row = 4

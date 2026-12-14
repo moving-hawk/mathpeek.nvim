@@ -1057,7 +1057,7 @@ test('window knows the supported position names and normalizes unknown values', 
   assert_eq(window.normalize_position(nil), 'cursor-below')
 end)
 
-test('window.compute_layout formula-above prefers above the block, then below, then cursor avoidance', function()
+test('window.compute_layout formula-above prefers above the block, then below, then clips outside the block', function()
   local above = window.compute_layout({
     width = 20,
     height = 4,
@@ -1095,8 +1095,9 @@ test('window.compute_layout formula-above prefers above the block, then below, t
   -- 0-indexed row right below the block (screen row 2) is 2
   assert_eq(below.win_row, 2)
 
-  -- No room on either side of the block -> cursor-only avoidance, up first
-  local fallback = window.compute_layout({
+  -- Neither side fits fully, but the block leaves rows above it -> clip into
+  -- that outside strip instead of covering the formula block.
+  local clipped = window.compute_layout({
     width = 20,
     height = 8,
     border = 'none',
@@ -1108,11 +1109,31 @@ test('window.compute_layout formula-above prefers above the block, then below, t
     screen_lines = 10,
     screen_cols = 80,
   })
-  assert_eq(fallback.placement, 'above', 'cursor fallback tries the preferred side first')
+  assert_eq(clipped.placement, 'above', 'clipped on the roomier outside side')
+  assert_true(clipped.from_anchor, 'still anchored outside the formula block')
+  assert_eq(clipped.win_row, 0)
+  assert_eq(clipped.height, 7, 'clipped to the 7 rows above the block')
+  assert_true(clipped.win_row + clipped.outer_height <= 7, 'never enters the formula block')
+
+  -- The block fills the whole screen vertically: cursor-only avoidance is the
+  -- last resort, and it still never covers the cursor row.
+  local fallback = window.compute_layout({
+    width = 20,
+    height = 8,
+    border = 'none',
+    position = 'formula-above',
+    cursor_row = 5,
+    cursor_col = 5,
+    anchor_top = 1,
+    anchor_bottom = 10,
+    screen_lines = 10,
+    screen_cols = 80,
+  })
+  assert_eq(fallback.placement, 'below', 'cursor fallback picks the roomier cursor side')
   assert_true(not fallback.from_anchor, 'degraded to cursor-row anchoring')
-  assert_eq(fallback.win_row, 0)
-  assert_eq(fallback.height, 7, 'shrunk to the space above the cursor row')
-  assert_true(fallback.win_row + fallback.outer_height <= 7, 'never covers cursor row 8')
+  assert_eq(fallback.win_row, 5)
+  assert_eq(fallback.height, 5, 'shrunk to the space below the cursor row')
+  assert_true(fallback.win_row > 4, 'never covers cursor row 5')
 end)
 
 test('window.compute_layout formula-below prefers below the block and flips above when needed', function()
@@ -1148,6 +1169,116 @@ test('window.compute_layout formula-below prefers below the block and flips abov
   assert_eq(above.placement, 'above')
   assert_eq(above.win_row, 15)
   assert_true(above.from_anchor)
+end)
+
+test('window.compute_layout never places a tall float inside the formula block', function()
+  -- Regression: a display block spanning screen rows 12..22 with a float that
+  -- would need 18 rows. Neither side fits fully; the float must be clipped into
+  -- the outside space (rows 1..11 above the block) instead of degrading to
+  -- cursor-only avoidance, which would cover the block being previewed.
+  local above = window.compute_layout({
+    width = 40,
+    height = 18,
+    border = 'none',
+    position = 'formula-above',
+    cursor_row = 18,
+    cursor_col = 1,
+    anchor_top = 12,
+    anchor_bottom = 22,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_true(above ~= nil, 'layout produced for the tall formula')
+  assert_eq(above.mode, 'formula-above')
+  assert_eq(above.placement, 'above', 'clipped on the roomier outside side')
+  assert_true(above.from_anchor, 'still anchored to the formula block')
+  assert_eq(above.win_row, 0)
+  assert_eq(above.height, 11, 'clipped to the 11 rows above the block')
+  assert_true(above.win_row + above.outer_height <= 12 - 1, 'float stays strictly above row 12')
+  assert_true(above.win_row + above.outer_height - 1 < 11, 'never enters the formula block')
+
+  -- formula-below with the same block: below it only 2 rows remain, so the
+  -- float flips to the roomier outside side instead of covering the block.
+  local below = window.compute_layout({
+    width = 40,
+    height = 18,
+    border = 'none',
+    position = 'formula-below',
+    cursor_row = 18,
+    cursor_col = 1,
+    anchor_top = 12,
+    anchor_bottom = 22,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(below.placement, 'above')
+  assert_true(below.from_anchor)
+  assert_true(below.win_row + below.outer_height <= 12 - 1, 'float stays outside the block')
+
+  -- Round border: the outside strip must still be honoured when it is thinner
+  -- than the border, by degrading the float to borderless.
+  local thin = window.compute_layout({
+    width = 40,
+    height = 18,
+    border = 'rounded',
+    position = 'formula-above',
+    cursor_row = 20,
+    cursor_col = 1,
+    anchor_top = 2,
+    anchor_bottom = 23,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(thin.border, 'none', 'border degraded to fit the single outside row')
+  assert_eq(thin.placement, 'above')
+  assert_eq(thin.height, 1)
+  assert_eq(thin.win_row + thin.outer_height, 1, 'float ends just above the block')
+end)
+
+test('window.available_cells sizes the render against the formula block outside space', function()
+  -- Cursor row 18 has 17 rows above it, but the block spanning 12..22 leaves only
+  -- 11 rows above it: the render budget must follow the outside space so the
+  -- image is scaled down instead of clipped into the formula.
+  local cols, rows = window.available_cells({
+    border = 'none',
+    position = 'formula-above',
+    cursor_row = 18,
+    cursor_col = 1,
+    anchor_top = 12,
+    anchor_bottom = 22,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(cols, 80)
+  assert_eq(rows, 11, 'outside rows, not the 17 cursor rows above')
+
+  -- With a border, the two border rows are reserved from the outside space.
+  local _, bordered = window.available_cells({
+    border = 'rounded',
+    position = 'formula-below',
+    cursor_row = 18,
+    cursor_col = 1,
+    anchor_top = 12,
+    anchor_bottom = 22,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(bordered, 9, 'outside rows minus two border rows')
+  assert_true(bordered <= 11, 'never exceeds the space outside the block')
+
+  -- Block fills the screen vertically: placement falls back to cursor avoidance,
+  -- so the cursor-side budget applies again.
+  local _, fallback = window.available_cells({
+    border = 'none',
+    position = 'formula-above',
+    cursor_row = 18,
+    cursor_col = 1,
+    anchor_top = 1,
+    anchor_bottom = 24,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_eq(fallback, 17, 'no outside space at all: cursor-side budget')
 end)
 
 test('window.compute_layout corner positions pin to an edge and never cover the cursor row', function()

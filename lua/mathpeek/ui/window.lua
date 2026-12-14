@@ -369,7 +369,8 @@ end
 ---
 --- `screen_lines`/`screen_cols`/`screen_*` below are 1-indexed where noted and
 --- 0-indexed (`*_0`) when they describe float rows/columns.
----@param params table
+---@param params table { border?, position?, cursor_row?, cursor_col?, anchor_top?,
+---  anchor_bottom?, anchor_col?, screen_lines?, screen_cols? }
 ---@return table|nil ctx nil when not even one content row is available
 local function layout_context(params)
   local border = normalize_border(params.border)
@@ -400,7 +401,13 @@ local function layout_context(params)
 
   -- Extremely flat splits: a border would consume the last usable row. Degrade
   -- to a borderless float so the preview still fits without covering the cursor.
-  if max_space < 1 + offsets.top + offsets.bottom then
+  local vert = offsets.top + offsets.bottom
+  -- Formula-anchored modes must stay outside the formula block: when the block
+  -- leaves only a borderless-thin strip (1..vert rows) beside it, degrade the
+  -- border so that strip still renders instead of covering the formula block.
+  local formula_mode = params.position == 'formula-above' or params.position == 'formula-below'
+  local outside_space = math.max(space.above_anchor, space.below_anchor)
+  if max_space < 1 + vert or (formula_mode and outside_space >= 1 and outside_space < 1 + vert) then
     border = 'none'
     offsets = { top = 0, right = 0, bottom = 0, left = 0 }
   end
@@ -431,13 +438,32 @@ end
 ---
 --- The render is sized against this so a cramped split produces a smaller image
 --- instead of a float that has to clip (and therefore re-compress) it.
----@param opts table|nil { position?, border?, win?, range?, cursor_row?, cursor_col?, screen_lines?, screen_cols? }
+---
+--- For the formula-anchored positions the budget follows the space left outside
+--- the formula block, so an oversized formula is rendered smaller instead of
+--- being clipped (squeezed) into the block it previews.
+---@param opts table|nil { position?, border?, win?, range?, anchor_range?, anchor_top?,
+---  anchor_bottom?, anchor_col?, cursor_row?, cursor_col?, screen_lines?, screen_cols? }
 ---@return integer cols, integer rows available content columns and rows (>= 1)
 function M.available_cells(opts)
   opts = opts or {}
-  local anchor = M.resolve_anchor(opts)
+  local anchor = M.resolve_anchor({
+    win = opts.win,
+    -- `anchor_range` is the explicit name; `range` is accepted for the callers
+    -- that forward their whole `open_or_update()` option table.
+    range = opts.anchor_range or opts.range,
+    cursor_row = opts.cursor_row,
+    cursor_col = opts.cursor_col,
+    anchor_top = opts.anchor_top,
+    anchor_bottom = opts.anchor_bottom,
+    anchor_col = opts.anchor_col,
+    screen_lines = opts.screen_lines,
+    screen_cols = opts.screen_cols,
+  })
+  local position = M.normalize_position(opts.position)
   local ctx = layout_context({
     border = opts.border,
+    position = position,
     cursor_row = anchor.cursor_row,
     cursor_col = anchor.cursor_col,
     anchor_top = anchor.top,
@@ -449,10 +475,20 @@ function M.available_cells(opts)
   if not ctx then
     return 1, 1
   end
-  -- Every mode can reach both sides of the cursor row (anchor modes fall back to
-  -- cursor-only avoidance, corner modes flip vertically), so the reachable space
-  -- is the best side. `position` only decides where the float lands.
-  local rows = math.max(1, ctx.max_space - ctx.vert_border)
+  -- Corner and cursor modes can reach both sides of the cursor row (corner modes
+  -- flip vertically), so the reachable space is the best side. Formula-anchored
+  -- modes stay outside the formula block, so their budget is the outside space.
+  local max_space = ctx.max_space
+  if position == 'formula-above' or position == 'formula-below' then
+    -- The float is kept outside the block, so the outside space is the budget;
+    -- only when the block leaves no usable row beside it does placement fall
+    -- back to cursor avoidance and the cursor-side budget apply.
+    local outside_space = math.max(ctx.space.above_anchor, ctx.space.below_anchor)
+    if outside_space >= 1 + ctx.vert_border then
+      max_space = outside_space
+    end
+  end
+  local rows = math.max(1, max_space - ctx.vert_border)
   local cols = math.max(1, ctx.screen_cols - ctx.horiz_border)
   return cols, rows
 end
@@ -563,23 +599,51 @@ function M.compute_layout(params)
     return nil, nil
   end
 
-  local chosen, side, from_anchor, corner_horizontal = nil, nil, false, nil
+  local chosen, side, corner_horizontal
+  local from_anchor = false
 
   if position == 'formula-above' or position == 'formula-below' then
     local first = (position == 'formula-above') and 'above' or 'below'
     local second = (first == 'above') and 'below' or 'above'
-    for _, candidate in ipairs({ first, second }) do
-      local fit
+    -- Place against the formula block's outside space, never inside it: the
+    -- float must not hide the very formula it previews.
+    local function place(candidate, clipped)
       if candidate == 'above' then
-        fit = place_above(space.above_anchor, ctx.anchor_top_0)
-      else
-        fit = place_below(space.below_anchor, ctx.anchor_bottom_0)
+        if clipped then
+          return clamp_above(space.above_anchor, ctx.anchor_top_0)
+        end
+        return place_above(space.above_anchor, ctx.anchor_top_0)
       end
-      if fit then
-        chosen, side, from_anchor = fit, candidate, true
-        break
+      if clipped then
+        return clamp_below(space.below_anchor, ctx.anchor_bottom_0)
       end
+      return place_below(space.below_anchor, ctx.anchor_bottom_0)
     end
+    local function try(candidates, clipped)
+      for _, candidate in ipairs(candidates) do
+        local fit = place(candidate, clipped)
+        if fit then
+          return fit, candidate
+        end
+      end
+      return nil, nil
+    end
+
+    -- Full-size placement on the preferred side, then on the opposite side.
+    chosen, side = try({ first, second }, false)
+    if chosen then
+      from_anchor = true
+    else
+      -- Neither side fits fully: clip into the roomier side *outside* the block
+      -- instead of degrading to cursor-only avoidance, which would cover the
+      -- formula block itself. The roomier side has at least as much budget as
+      -- the other, so a failed clip there means neither side can hold a row.
+      local roomier = (space.above_anchor >= space.below_anchor) and 'above' or 'below'
+      chosen, side = try({ roomier }, true)
+      from_anchor = chosen ~= nil
+    end
+    -- The block fills the screen vertically: only then is cursor-only avoidance
+    -- (or refusing to open at all) acceptable.
     if not chosen then
       chosen, side = cursor_pick(first)
     end

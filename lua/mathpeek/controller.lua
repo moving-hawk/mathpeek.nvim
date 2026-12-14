@@ -358,7 +358,13 @@ local function dispatch_render(payload, opts)
     local fg = get_normal_fg()
     -- Size the pixel budget against the space the float can actually occupy, so a
     -- cramped split shrinks the image instead of clipping (re-compressing) it.
-    local avail_cols, avail_rows = window.available_cells(window_opts(opts))
+    -- The formula range matters for the formula-anchored positions: the budget
+    -- then follows the space outside the formula block, so an oversized formula
+    -- is scaled down instead of being clipped into the block it previews.
+    local wopts = window_opts(opts)
+    wopts.position = ctrl.config.position
+    wopts.anchor_range = wopts.range
+    local avail_cols, avail_rows = window.available_cells(wopts)
     local max_cols = math.max(1, math.min(cfg_max_cols, avail_cols))
     local max_rows = math.max(1, math.min(cfg_max_rows, avail_rows))
     local max_px = { math.floor(max_cols * eff_cell_w), math.floor(max_rows * eff_cell_h) }
