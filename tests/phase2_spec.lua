@@ -253,6 +253,26 @@ test('scanner extracts custom environment macros with TeX boundaries, comments, 
   assert_eq(feq.src:sub(feq.cursor + 1, feq.cursor + 1), 'x')
 end)
 
+test('scanner wraps two-level custom environment macros with an accurate cursor offset', function()
+  local env_macros = {
+    { open = '\\bea', close = '\\eea', env = 'equation', envs = { 'equation', 'aligned' } },
+  }
+  local lines = {
+    '\\bea',
+    ' a &= b \\eea',
+  }
+  local amp_col = lines[2]:find('&', 1, true) - 1
+  local f = scanner.scan_lines(lines, 1, amp_col, { filetype = 'tex', env_macros = env_macros })
+  assert_true(f ~= nil, 'two-level custom environment extracted')
+  assert_eq(f.custom_env, true)
+  assert_eq(f.src, '\\begin{equation}\\begin{aligned}\n a &= b \\end{aligned}\\end{equation}')
+  assert_eq(f.src:sub(f.cursor + 1, f.cursor + 1), '&', 'cursor maps into the nested wrapper')
+  assert_eq(f.cursor_offset, f.cursor)
+  assert_eq(f.range[1], 0)
+  assert_eq(f.range[3], 1)
+  assert_eq(f.range[4], #lines[2])
+end)
+
 test('scanner handles Typst inline/display, comments, strings, raw spans, and unclosed math', function()
   local lines = {
     '// $in_line_comment$',
@@ -471,6 +491,207 @@ test('macro collects from markdown math blocks, config.macros, macro_files (mtim
   vim.api.nvim_buf_delete(md_buf, { force = true })
   vim.fn.delete(tmp_dir, 'rf')
   assert_true(ok_run, tostring(run_err))
+end)
+
+test('macro auto-discovers same-dir .sty fallback without macro_files', function()
+  macro._reset()
+  local tmp_dir = ROOT .. '/.tmp-test-macro-sty'
+  vim.fn.delete(tmp_dir, 'rf')
+  vim.fn.mkdir(tmp_dir, 'p')
+  local f = assert(io.open(tmp_dir .. '/local.sty', 'w'))
+  f:write(
+    '\\newcommand{\\FromSty}{\\mathbb{S}}\n'
+      .. '\\newcommand{\\bea}{\\begin{equation}\\begin{aligned}}\n'
+      .. '\\newcommand{\\eea}{\\end{aligned}\\end{equation}}\n'
+  )
+  f:close()
+  local main_f = assert(io.open(tmp_dir .. '/main.tex', 'w'))
+  main_f:write('\\documentclass{article}\n')
+  main_f:close()
+
+  local buf = make_buf('tex', {
+    '\\documentclass{article}',
+    '\\bea',
+    ' a &= b \\eea',
+  })
+  vim.api.nvim_buf_set_name(buf, tmp_dir .. '/main.tex')
+  local ok, err = pcall(function()
+    local collected = macro.collect(buf, {})
+    local out, exp_err = macro.expand('\\FromSty', collected)
+    assert_nil(exp_err)
+    assert_eq(out, '\\mathbb{S}', 'same-dir .sty fallback macro discovered')
+
+    local found = nil
+    for _, spec in ipairs(macro.extract_env_macros(collected)) do
+      if spec.open == '\\bea' then
+        found = spec
+      end
+    end
+    assert_true(found ~= nil, 'two-level env pair extracted from .sty')
+    assert_eq(found.close, '\\eea')
+    assert_eq(found.env, 'equation')
+    assert_eq(found.envs[2], 'aligned')
+  end)
+
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+  vim.fn.delete(tmp_dir, 'rf')
+  assert_true(ok, tostring(err))
+end)
+
+test('macro preamble \\usepackage skips missing system packages and reads local .sty', function()
+  macro._reset()
+  local tmp_dir = ROOT .. '/.tmp-test-macro-usepackage'
+  vim.fn.delete(tmp_dir, 'rf')
+  vim.fn.mkdir(tmp_dir, 'p')
+  -- Saturate the same-dir .sty fallback cap with alphabetically earlier files so
+  -- only preamble \usepackage resolution can load mydefs.sty.
+  for i = 1, 10 do
+    local filler = assert(io.open(string.format('%s/a%02d.sty', tmp_dir, i), 'w'))
+    filler:write('% filler\n')
+    filler:close()
+  end
+  local f = assert(io.open(tmp_dir .. '/mydefs.sty', 'w'))
+  f:write('\\newcommand{\\FromPkg}{\\mathfrak{g}}\n')
+  f:close()
+  local main_f = assert(io.open(tmp_dir .. '/main.tex', 'w'))
+  main_f:write('\\documentclass{article}\n')
+  main_f:close()
+
+  local buf = make_buf('tex', {
+    '\\documentclass{article}',
+    '\\usepackage{amsmath,mydefs}',
+    '\\begin{document}',
+    '\\end{document}',
+  })
+  vim.api.nvim_buf_set_name(buf, tmp_dir .. '/main.tex')
+  local ok, err = pcall(function()
+    local collected = macro.collect(buf, {})
+    local out, exp_err = macro.expand('\\FromPkg', collected)
+    assert_nil(exp_err)
+    assert_eq(out, '\\mathfrak{g}', 'local package .sty loaded via \\usepackage')
+    assert_nil(collected['\\amsmath'], 'missing system package is skipped')
+  end)
+
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+  vim.fn.delete(tmp_dir, 'rf')
+  assert_true(ok, tostring(err))
+end)
+
+test('macro follows recursive \\input references and breaks include cycles', function()
+  macro._reset()
+  local tmp_dir = ROOT .. '/.tmp-test-macro-input'
+  vim.fn.delete(tmp_dir, 'rf')
+  vim.fn.mkdir(tmp_dir .. '/defs', 'p')
+  local function write(path, content)
+    local f = assert(io.open(path, 'w'))
+    f:write(content)
+    f:close()
+  end
+  write(tmp_dir .. '/defs/a.tex', '\\newcommand{\\FromA}{\\alpha}\n\\input{defs/b}\n')
+  write(tmp_dir .. '/defs/b.tex', '\\newcommand{\\FromB}{\\beta}\n\\input{defs/a}\n')
+  write(tmp_dir .. '/main.tex', '\\documentclass{article}\n')
+
+  local buf = make_buf('tex', {
+    '\\documentclass{article}',
+    '\\input{defs/a}',
+    '\\begin{document}',
+    '\\end{document}',
+  })
+  vim.api.nvim_buf_set_name(buf, tmp_dir .. '/main.tex')
+  local ok, err = pcall(function()
+    local collected = macro.collect(buf, {})
+    local out, exp_err = macro.expand('\\FromA + \\FromB', collected)
+    assert_nil(exp_err)
+    assert_eq(out, '\\alpha + \\beta', 'recursive \\input definitions loaded once')
+  end)
+
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+  vim.fn.delete(tmp_dir, 'rf')
+  assert_true(ok, tostring(err))
+end)
+
+test('macro discovers a parent main file preamble when the buffer has no documentclass', function()
+  macro._reset()
+  local tmp_dir = ROOT .. '/.tmp-test-macro-main'
+  vim.fn.delete(tmp_dir, 'rf')
+  vim.fn.mkdir(tmp_dir .. '/chapters', 'p')
+  local function write(path, content)
+    local f = assert(io.open(path, 'w'))
+    f:write(content)
+    f:close()
+  end
+  write(tmp_dir .. '/main.tex', '\\documentclass{article}\n\\usepackage{amsmath,pkgs/myshared}\n')
+  vim.fn.mkdir(tmp_dir .. '/pkgs', 'p')
+  write(tmp_dir .. '/pkgs/myshared.sty', '\\newcommand{\\FromMainPkg}{\\mathcal{M}}\n')
+  write(tmp_dir .. '/chapters/body.tex', '\\newcommand{\\FromBufInput}{\\eta}\n')
+  write(tmp_dir .. '/chapters/ch.tex', 'text\n')
+
+  local buf = make_buf('tex', {
+    '\\input{chapters/body}',
+    'text',
+  })
+  vim.api.nvim_buf_set_name(buf, tmp_dir .. '/chapters/ch.tex')
+  local ok, err = pcall(function()
+    local collected = macro.collect(buf, {})
+    local out, exp_err = macro.expand('\\FromMainPkg + \\FromBufInput', collected)
+    assert_nil(exp_err)
+    assert_eq(out, '\\mathcal{M} + \\eta', 'main preamble package and buffer input discovered')
+  end)
+
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+  vim.fn.delete(tmp_dir, 'rf')
+  assert_true(ok, tostring(err))
+end)
+
+test('macro extracts outer-braced, two-level, and \\DeclareRobustCommand environment macros', function()
+  macro._reset()
+  local defs = macro.parse_definitions([[
+    \newcommand{\bea}{\begin{equation}\begin{aligned}}
+    \newcommand{\eea}{\end{aligned}\end{equation}}
+    \newcommand{\bal}{{\begin{align}}}
+    \newcommand{\eal}{{\end{align}}}
+    \DeclareRobustCommand{\bga}{\begin{gather}}
+    \DeclareRobustCommand*{\ega}{\end{gather}}
+    \DeclareRobustCommand*{\robust}[1]{\mathbf{#1}}
+  ]])
+  local out, exp_err = macro.expand('\\robust{x}', defs)
+  assert_nil(exp_err)
+  assert_eq(out, '\\mathbf{x}', '\\DeclareRobustCommand* definition reused by expander')
+
+  local by_open = {}
+  for _, spec in ipairs(macro.extract_env_macros(defs)) do
+    by_open[spec.open] = spec
+  end
+  assert_true(by_open['\\bea'] ~= nil, 'two-level opener extracted')
+  assert_eq(by_open['\\bea'].close, '\\eea')
+  assert_eq(by_open['\\bea'].env, 'equation')
+  assert_eq(by_open['\\bea'].envs[1], 'equation')
+  assert_eq(by_open['\\bea'].envs[2], 'aligned')
+  assert_true(by_open['\\bal'] ~= nil, 'outer-braced env body extracted')
+  assert_eq(by_open['\\bal'].close, '\\eal')
+  assert_eq(by_open['\\bal'].env, 'align')
+  assert_true(by_open['\\bga'] ~= nil, '\\DeclareRobustCommand env pair extracted')
+  assert_eq(by_open['\\bga'].close, '\\ega')
+  assert_eq(by_open['\\bga'].env, 'gather')
+
+  local mismatched = macro.extract_env_macros({
+    ['\\b'] = '\\begin{equation}\\begin{aligned}',
+    ['\\e'] = '\\end{equation}\\end{aligned}',
+  })
+  assert_eq(#mismatched, 0, 'reversed two-level end chain is not paired')
+  local nonmath = macro.extract_env_macros({
+    ['\\b'] = '\\begin{equation}\\begin{pmatrix}',
+    ['\\e'] = '\\end{pmatrix}\\end{equation}',
+  })
+  assert_eq(#nonmath, 0, 'both environments must be in the math whitelist')
 end)
 
 -- ---------------------------------------------------------------------------

@@ -25,6 +25,28 @@ local CUSTOM_ENV_TARGETS = {
   ['eqnarray*'] = 'align*',
 }
 
+--- Build the wrapper for a custom environment macro pair. Single-level specs
+--- use `spec.env`; two-level specs (e.g. equation + aligned) preserve their
+--- nested begin/end order with each environment canonicalized for MiTeX.
+local function custom_env_wrapper(spec)
+  local envs = spec.envs
+  if type(envs) ~= 'table' or #envs == 0 then
+    envs = { spec.env }
+  end
+  local prefix_parts = {}
+  local suffix_parts = {}
+  for _, env in ipairs(envs) do
+    local target = CUSTOM_ENV_TARGETS[env] or env
+    prefix_parts[#prefix_parts + 1] = '\\begin{' .. target .. '}'
+    suffix_parts[#suffix_parts + 1] = '\\end{' .. target .. '}'
+  end
+  local suffix_reversed = {}
+  for i = #suffix_parts, 1, -1 do
+    suffix_reversed[#suffix_reversed + 1] = suffix_parts[i]
+  end
+  return table.concat(prefix_parts), table.concat(suffix_reversed)
+end
+
 local function is_blank_line(line)
   return line == nil or line:match('^%s*$') ~= nil
 end
@@ -246,11 +268,8 @@ local function scan_custom_envs(lines, row, col, win_start, win_end, opts)
   local function build_formula(open_ev, close_r, close_start_col, close_text)
     local sr, sc = open_ev.sr, open_ev.sc
     local open_text = open_ev.spec.open
-    local env = open_ev.spec.env
-    local target = CUSTOM_ENV_TARGETS[env] or env
     local body = M.slice_lines(lines, sr, sc + #open_text, close_r, close_start_col)
-    local prefix = '\\begin{' .. target .. '}'
-    local suffix = '\\end{' .. target .. '}'
+    local prefix, suffix = custom_env_wrapper(open_ev.spec)
     local src = prefix .. body .. suffix
     local raw_cursor = M.offset_in_lines(lines, sr, sc, row, col)
     local cursor

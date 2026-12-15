@@ -2363,6 +2363,56 @@ test('extract auto-unwraps custom environment macros from a LaTeX preamble', fun
   vim.api.nvim_buf_delete(open_buf, { force = true })
 end)
 
+test('extract auto-discovers local .sty macro environments without macro_files', function()
+  macro._reset()
+  local tmp_dir = ROOT .. '/.tmp-test-phase1-macro-sty'
+  vim.fn.delete(tmp_dir, 'rf')
+  vim.fn.mkdir(tmp_dir, 'p')
+  local f = assert(io.open(tmp_dir .. '/mydefs.sty', 'w'))
+  f:write(
+    '\\newcommand{\\bea}{\\begin{equation}\\begin{aligned}}\n' .. '\\newcommand{\\eea}{\\end{aligned}\\end{equation}}\n'
+  )
+  f:close()
+  local main_f = assert(io.open(tmp_dir .. '/main.tex', 'w'))
+  main_f:write('\\documentclass{article}\n')
+  main_f:close()
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].filetype = 'latex'
+  local body_line = 'a &= b \\eea'
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+    '\\documentclass{article}',
+    '\\usepackage{amsmath,mydefs}',
+    '\\bea',
+    body_line,
+  })
+  vim.api.nvim_buf_set_name(buf, tmp_dir .. '/main.tex')
+  local ok, err = pcall(function()
+    local amp_col = body_line:find('&', 1, true) - 1
+    local formula = extract.at_cursor({ bufnr = buf, row = 3, col = amp_col })
+    assert_true(formula ~= nil, 'custom environment from local .sty extracted')
+    assert_eq(formula.lang, 'latex')
+    assert_eq(formula.display, true)
+    assert_eq(formula.custom_env, true)
+    assert_eq(
+      formula.src,
+      '\\begin{equation}\\begin{aligned}\na &= b \\end{aligned}\\end{equation}',
+      'two-level wrapper preserved'
+    )
+    assert_eq(formula.src:sub(formula.cursor + 1, formula.cursor + 1), '&', 'cursor maps into wrapper')
+    assert_eq(formula.cursor_offset, formula.cursor)
+    assert_eq(formula.range[1], 2)
+    assert_eq(formula.range[3], 3)
+    assert_eq(formula.range[4], #body_line)
+  end)
+
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+  vim.fn.delete(tmp_dir, 'rf')
+  assert_true(ok, tostring(err))
+end)
+
 test('no unexpected global variables leaked by mathpeek modules', function()
   local allowed_new = {
     loaded_mathpeek = true,
