@@ -243,3 +243,11 @@ require('mathpeek').setup({
 - 架构、状态机与设计取舍：[DESIGN.md](./DESIGN.md)
 - 内置帮助（安装、配置、命令、已知限制）：`:help mathpeek`
 - 面向编码 agent 的仓库约定：[AGENTS.md](./AGENTS.md)
+
+## License
+
+本项目采用 `MIT OR Apache-2.0` 双许可，可任选其一使用。许可全文见
+[LICENSE-MIT](./LICENSE-MIT) 与 [LICENSE-APACHE](./LICENSE-APACHE)。
+
+内嵌的第三方组件（包括内嵌自 `mitex` 0.2.4 的 Typst 侧定义）及其上游归属与许可声明见
+[THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

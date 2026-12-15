@@ -337,4 +337,13 @@ protocol mismatch~
 - 'oversample' 只提升像素密度，不改变显示尺寸；终端若忽略 Kitty 图形的缩放
   能力，图像仍按给定 cell 区域显示，效果等价于 'oversample' = 1.0。
 
+==============================================================================
+许可证						*mathpeek-license*
+
+mathpeek.nvim 以 MIT 或 Apache-2.0 双许可发布，可任选其一使用。许可全文见
+仓库根目录的 LICENSE-MIT 与 LICENSE-APACHE。
+
+内嵌的第三方组件（包括内嵌自 mitex 0.2.4 的 Typst 侧定义）及其上游归属与
+许可声明见仓库根目录的 THIRD_PARTY_NOTICES.md。
+
  vim:tw=78:ts=8:ft=help:norl:
