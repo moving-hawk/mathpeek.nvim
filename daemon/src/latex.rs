@@ -63,6 +63,10 @@ pub fn normalize_math_envs(source: &str) -> String {
 const CURSOR_SENTINEL: char = '\u{E000}';
 const CURSOR_TYPST: &str = "#mathpeek-cursor;";
 
+/// Maximum number of unknown-command placeholders substituted before giving up
+/// and returning the original MiTeX error.
+pub const MAX_UNKNOWN_CMD_FALLBACKS: usize = 16;
+
 /// Low-level TeX spacing primitives MiTeX does not implement, paired with a flag
 /// telling whether TeX also accepts `plus <dimen>` / `minus <dimen>` glue.
 const SPACING_PRIMITIVES: [(&[u8], bool); 4] = [
@@ -259,17 +263,104 @@ pub fn normalize_latex(source: &str) -> String {
     strip_tex_spacing_primitives(&normalize_math_envs(source))
 }
 
+/// Extract the command name from a MiTeX `unknown command: \<name>` error.
+///
+/// A control word name is a run of ASCII letters; a control symbol name is a
+/// single arbitrary character. Returns `None` when the message is not an
+/// unknown-command error.
+fn unknown_command_name(msg: &str) -> Option<&str> {
+    const MARKER: &str = "unknown command: \\";
+    let rest = msg.split_once(MARKER)?.1;
+    let first = rest.chars().next()?;
+    let mut end = first.len_utf8();
+    if first.is_ascii_alphabetic() {
+        for (idx, ch) in rest.char_indices().skip(1) {
+            if ch.is_ascii_alphabetic() {
+                end = idx + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    Some(&rest[..end])
+}
+
+/// Typst-side replacement for an unknown command: a conspicuous red upright
+/// literal rendering of the original control sequence.
+fn unknown_command_placeholder(name: &str) -> String {
+    format!(r"\textcolor{{red}}{{\text{{\textbackslash {name}}}}}")
+}
+
+/// Replace unescaped `\<name>` occurrences with `unknown_command_placeholder`.
+///
+/// A letter command name must not be followed by an ASCII letter, so `\Tr`
+/// does not clobber `\Trace`. The backslash run ending at the candidate must
+/// have odd length, so `\\Tr` (a line break followed by text) is untouched.
+fn replace_unknown_command(source: &str, name: &str) -> String {
+    let target = format!("\\{name}");
+    let replacement = unknown_command_placeholder(name);
+    let name_is_letter_command = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    let mut changed = false;
+
+    while let Some(idx) = rest.find(&target) {
+        let prefix = &rest[..idx];
+        let preceding_backslashes = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        let after_idx = idx + target.len();
+        let tail = &rest[after_idx..];
+        let boundary_ok = !name_is_letter_command
+            || !matches!(tail.chars().next(), Some(c) if c.is_ascii_alphabetic());
+
+        if (preceding_backslashes + 1) % 2 == 1 && boundary_ok {
+            out.push_str(prefix);
+            out.push_str(&replacement);
+            changed = true;
+        } else {
+            out.push_str(&rest[..after_idx]);
+        }
+        rest = tail;
+    }
+
+    out.push_str(rest);
+    if changed { out } else { source.to_string() }
+}
+
 /// Convert macro-expanded LaTeX math content (without outer `$` delimiters)
 /// into Typst math syntax using mitex with `\mathpeekcursor` registered.
+///
+/// Unknown commands are replaced by a red upright literal placeholder and the
+/// conversion is retried, up to `MAX_UNKNOWN_CMD_FALLBACKS` substitutions.
 pub fn convert_math(source: &str) -> Result<String, String> {
     let normalized = normalize_latex(source);
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return Err("empty latex math source".to_string());
     }
-    let encoded = encode_cursor_sentinel(trimmed);
-    let converted = mitex::convert_math(&encoded, Some(MATHPEEK_SPEC.clone()))?;
-    Ok(converted.replace(CURSOR_SENTINEL, CURSOR_TYPST))
+
+    let mut current = trimmed.to_string();
+    let mut fallbacks = 0;
+    loop {
+        let encoded = encode_cursor_sentinel(&current);
+        match mitex::convert_math(&encoded, Some(MATHPEEK_SPEC.clone())) {
+            Ok(converted) => return Ok(converted.replace(CURSOR_SENTINEL, CURSOR_TYPST)),
+            Err(msg) => {
+                let Some(name) = unknown_command_name(&msg) else {
+                    return Err(msg);
+                };
+                if fallbacks >= MAX_UNKNOWN_CMD_FALLBACKS {
+                    return Err(msg);
+                }
+                let replaced = replace_unknown_command(&current, name);
+                if replaced == current {
+                    return Err(msg);
+                }
+                current = replaced;
+                fallbacks += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -359,11 +450,50 @@ mod tests {
     }
 
     #[test]
+    fn falls_back_for_single_unknown_command() {
+        let out = convert_math(r"\Tr").expect("unknown command falls back");
+        assert!(out.contains("Tr"), "placeholder keeps command name: {out}");
+        assert!(
+            out.contains("colortext"),
+            "placeholder is wrapped in a color: {out}"
+        );
+    }
+
+    #[test]
+    fn falls_back_for_single_symbol_unknown_command() {
+        let out = convert_math(r"\0").expect("single-symbol unknown command falls back");
+        assert!(out.contains('0'), "placeholder keeps symbol: {out}");
+        assert!(
+            out.contains("colortext"),
+            "placeholder is wrapped in a color: {out}"
+        );
+    }
+
+    #[test]
+    fn falls_back_for_multiple_unknown_commands() {
+        let out = convert_math(r"\Tr + \MyOp").expect("multiple unknown commands fall back");
+        assert!(out.contains("Tr"), "first name kept: {out}");
+        assert!(out.contains("MyOp"), "second name kept: {out}");
+        assert!(!out.contains("MyOpTr"), "names stay separate: {out}");
+    }
+
+    #[test]
+    fn unknown_command_prefix_does_not_clobber_longer_command() {
+        assert_eq!(
+            replace_unknown_command(r"\Tr + \Trace", "Tr"),
+            r"\textcolor{red}{\text{\textbackslash Tr}} + \Trace"
+        );
+        // End-to-end: `\fr` is unknown but must not corrupt the known `\frac`.
+        let out = convert_math(r"\fr + \frac{1}{2}").expect("prefix-protected fallback converts");
+        assert!(out.contains("frac"), "known \\frac survives: {out}");
+    }
+
+    #[test]
     fn rejects_invalid_latex_syntax() {
-        let res = convert_math(r"\unknownlatexcommand{a}");
+        let res = convert_math(r"\end{}");
         assert!(
             res.is_err(),
-            "expected convert error on unknown command, got {res:?}"
+            "expected convert error on malformed environment, got {res:?}"
         );
     }
 }

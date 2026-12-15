@@ -352,8 +352,8 @@ test('controller full pipeline on .tex and .typ buffers with LRU cache hit and S
   local prev_png_bytes = h.active_imgs[prev_img_id] and h.active_imgs[prev_img_id].bytes
   assert_true(type(prev_png_bytes) == 'string' and prev_png_bytes:sub(1, 8) == PNG_SIG, 'previous PNG bytes stored')
 
-  -- Edit line 2 to invalid LaTeX: $\undefinedmacrofoo$
-  vim.api.nvim_buf_set_lines(tex_buf, 1, 2, false, { 'Broken $\\undefinedmacrofoo$ here.' })
+  -- Edit line 2 to invalid LaTeX syntax: $\end{}$
+  vim.api.nvim_buf_set_lines(tex_buf, 1, 2, false, { 'Broken $\\end{}$ here.' })
   vim.api.nvim_win_set_cursor(0, { 2, 12 })
   controller.update({ cursor_row = 2, cursor_col = 12 })
 
