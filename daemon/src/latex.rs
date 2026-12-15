@@ -63,6 +63,159 @@ pub fn normalize_math_envs(source: &str) -> String {
 const CURSOR_SENTINEL: char = '\u{E000}';
 const CURSOR_TYPST: &str = "#mathpeek-cursor;";
 
+/// Low-level TeX spacing primitives MiTeX does not implement, paired with a flag
+/// telling whether TeX also accepts `plus <dimen>` / `minus <dimen>` glue.
+const SPACING_PRIMITIVES: [(&[u8], bool); 4] = [
+    (b"\\mkern", false),
+    (b"\\kern", false),
+    (b"\\mskip", true),
+    (b"\\hskip", true),
+];
+
+/// TeX units accepted after a dimension value. Two ASCII letters each, so a
+/// match always ends on a character boundary.
+const TEX_UNITS: [&[u8]; 12] = [
+    b"mu", b"pt", b"em", b"ex", b"in", b"cm", b"mm", b"bp", b"dd", b"cc", b"sp", b"pc",
+];
+
+/// Glue keywords that may follow the natural width of `\mskip` / `\hskip`.
+const GLUE_KEYWORDS: [&[u8]; 2] = [b"plus", b"minus"];
+
+fn skip_hspace(bytes: &[u8], mut i: usize) -> usize {
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    i
+}
+
+/// Parse `[+|-]? <number> [<hspace>] <unit>` at `i`, returning the index just
+/// past the unit. Returns `None` when there is no well-formed dimension, so the
+/// caller can leave the source untouched.
+fn parse_tex_dimen(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut i = skip_hspace(bytes, i);
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i = skip_hspace(bytes, i + 1);
+    }
+
+    // A number is `123`, `1.5`, or `.5` — at least one digit overall.
+    let mut has_digit = false;
+    while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+        has_digit = true;
+        i += 1;
+    }
+    if matches!(bytes.get(i), Some(b'.')) {
+        i += 1;
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            has_digit = true;
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+
+    i = skip_hspace(bytes, i);
+
+    let unit = bytes.get(i..i + 2)?;
+    if !unit.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    // A letter right after the unit means we are eating the head of a word
+    // (`\kern 1index`), not a dimension.
+    if matches!(bytes.get(i + 2), Some(c) if c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if !TEX_UNITS.contains(&unit) {
+        return None;
+    }
+
+    Some(i + 2)
+}
+
+/// Parse a dimension plus any `plus`/`minus` glue that TeX allows for skip
+/// primitives, returning the index just past the last consumed token.
+fn parse_tex_glue(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut i = parse_tex_dimen(bytes, i)?;
+
+    loop {
+        let at = skip_hspace(bytes, i);
+        let mut advanced = None;
+        for keyword in GLUE_KEYWORDS {
+            if bytes.get(at..at + keyword.len()) != Some(keyword) {
+                continue;
+            }
+            let after = at + keyword.len();
+            if matches!(bytes.get(after), Some(c) if c.is_ascii_alphabetic()) {
+                continue;
+            }
+            if let Some(end) = parse_tex_dimen(bytes, after) {
+                advanced = Some(end);
+                break;
+            }
+        }
+        match advanced {
+            Some(end) => i = end,
+            None => return Some(i),
+        }
+    }
+}
+
+/// Strip TeX low-level unparenthesized spacing primitives (`\mkern`, `\kern`,
+/// `\mskip`, `\hskip`) together with their dimension arguments, which MiTeX
+/// cannot represent. Anything that is not a well-formed primitive+dimen is kept
+/// verbatim, and escaped occurrences (`\\mkern`) are left alone.
+pub fn strip_tex_spacing_primitives(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+
+        // A run of n backslashes is (n-1)/2 `\\` line breaks plus, when n is
+        // odd, a real control-sequence prefix at its last backslash.
+        let run = bytes[i..].iter().take_while(|&&b| b == b'\\').count();
+        if run % 2 == 1 {
+            let command_start = i + run - 1;
+            if let Some(end) = match_spacing_primitive(bytes, command_start) {
+                out.push_str(&input[copied..command_start]);
+                copied = end;
+                i = end;
+                continue;
+            }
+        }
+        i += run;
+    }
+
+    out.push_str(&input[copied..]);
+    out
+}
+
+/// Match one spacing primitive at `start` (a backslash) and return the index
+/// just past its dimension argument, or `None` when this is some other command
+/// such as `\kernel`.
+fn match_spacing_primitive(bytes: &[u8], start: usize) -> Option<usize> {
+    for (name, has_glue) in SPACING_PRIMITIVES {
+        if bytes.get(start..start + name.len()) != Some(name) {
+            continue;
+        }
+        let after = start + name.len();
+        if matches!(bytes.get(after), Some(c) if c.is_ascii_alphabetic()) {
+            continue;
+        }
+        return if has_glue {
+            parse_tex_glue(bytes, after)
+        } else {
+            parse_tex_dimen(bytes, after)
+        };
+    }
+    None
+}
+
 /// Replace `\mathpeekcursor` control-word occurrences with a single PUA sentinel
 /// character so `mitex` preserves exact attachment/argument structure even though
 /// `mitex 0.2.4`'s internal `TypstRepr` hardcodes `DEFAULT_SPEC`.
@@ -100,10 +253,16 @@ fn encode_cursor_sentinel(source: &str) -> String {
     out
 }
 
+/// Preprocess LaTeX math source before `mitex` conversion: normalize top-level
+/// environments and drop spacing primitives MiTeX cannot parse.
+pub fn normalize_latex(source: &str) -> String {
+    strip_tex_spacing_primitives(&normalize_math_envs(source))
+}
+
 /// Convert macro-expanded LaTeX math content (without outer `$` delimiters)
 /// into Typst math syntax using mitex with `\mathpeekcursor` registered.
 pub fn convert_math(source: &str) -> Result<String, String> {
-    let normalized = normalize_math_envs(source);
+    let normalized = normalize_latex(source);
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
         return Err("empty latex math source".to_string());
@@ -143,6 +302,60 @@ mod tests {
 
         let eq = normalize_math_envs(r"\begin{equation}E = mc^2\end{equation}");
         assert_eq!(eq, "E = mc^2");
+    }
+
+    #[test]
+    fn strips_mkern_padding_around_accent() {
+        let stripped = strip_tex_spacing_primitives(
+            r"\mkern 1.5mu\overline{\mkern-1.5mu\mathcal{D}\mkern-1.5mu}\mkern 1.5mu",
+        );
+        assert_eq!(stripped, r"\overline{\mathcal{D}}");
+
+        let converted =
+            convert_math(r"\mkern 1.5mu\overline{\mkern-1.5mu\mathcal{D}\mkern-1.5mu}\mkern 1.5mu")
+                .unwrap();
+        assert!(!converted.contains("1.5"), "leftover dimen in: {converted}");
+        assert!(!converted.contains("mu"), "leftover unit in: {converted}");
+        assert!(
+            converted.contains("overline"),
+            "expected overline in: {converted}"
+        );
+    }
+
+    #[test]
+    fn strips_kern_and_skip_glue() {
+        assert_eq!(strip_tex_spacing_primitives(r"\kern-0.2em x"), " x");
+        assert_eq!(
+            strip_tex_spacing_primitives(r"a\mskip 3mu plus 1mu minus 1mu b"),
+            "a b"
+        );
+        // `.5`-style shorthand, `plus`/`minus` in either order, missing glue.
+        assert_eq!(
+            strip_tex_spacing_primitives(r"\hskip .5pt minus 0.1pt plus 2pt x"),
+            " x"
+        );
+        assert_eq!(
+            strip_tex_spacing_primitives(r"a\hskip1.5em\quad b"),
+            "a\\quad b"
+        );
+        assert_eq!(strip_tex_spacing_primitives(r"x\mskip 3mu y"), "x y");
+    }
+
+    #[test]
+    fn keeps_commands_sharing_a_prefix_and_escaped_backslashes() {
+        // `\kernel` must not be mistaken for `\kern`.
+        assert_eq!(strip_tex_spacing_primitives(r"\kernel{x}"), r"\kernel{x}");
+        // `\\mkern 1.5mu` is a line break followed by the literal text `mkern`.
+        assert_eq!(
+            strip_tex_spacing_primitives(r"\\mkern 1.5mu"),
+            r"\\mkern 1.5mu"
+        );
+        // No dimension after the primitive: keep everything verbatim.
+        assert_eq!(strip_tex_spacing_primitives(r"\mkern {x}"), r"\mkern {x}");
+        assert_eq!(
+            strip_tex_spacing_primitives(r"\kern 1index"),
+            r"\kern 1index"
+        );
     }
 
     #[test]
