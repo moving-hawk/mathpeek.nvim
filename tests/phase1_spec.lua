@@ -2257,6 +2257,40 @@ test('extract ignores an unclosed $$ whose error node swallows \\end{document}',
   vim.api.nvim_buf_delete(buf2, { force = true })
 end)
 
+test('macro strips built-in \\ensuremath directly and inside a \\newcommand expansion', function()
+  macro._reset()
+  local collected = macro.collect(nil, {})
+
+  local direct, err_direct = macro.expand('\\ensuremath{\\mathbb{C}}', collected)
+  assert_nil(err_direct)
+  assert_true(direct:find('\\ensuremath', 1, true) == nil, 'direct \\ensuremath is stripped')
+  assert_true(direct:find('\\mathbb{C}', 1, true) ~= nil, 'direct \\ensuremath keeps its argument')
+  assert_eq(direct, '\\mathbb{C}')
+
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].filetype = 'latex'
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+    '\\newcommand{\\bC}{\\ensuremath{\\mathbb{C}}}',
+  })
+  local collected_buf = macro.collect(buf, {})
+  local nested, err_nested = macro.expand('\\bC^3', collected_buf)
+  assert_nil(err_nested)
+  assert_true(nested:find('\\ensuremath', 1, true) == nil, 'nested \\ensuremath is stripped')
+  assert_true(nested:find('\\mathbb{C}', 1, true) ~= nil, 'nested \\ensuremath keeps its argument')
+  assert_eq(nested, '\\mathbb{C}^3')
+  vim.api.nvim_buf_delete(buf, { force = true })
+
+  -- An explicit user definition of \\ensuremath still wins over the built-in.
+  local overridden = macro.collect(nil, {
+    macros = {
+      ['\\ensuremath'] = { nargs = 1, body = '\\mathrm{#1}' },
+    },
+  })
+  local out_override, err_override = macro.expand('\\ensuremath{x}', overridden)
+  assert_nil(err_override)
+  assert_eq(out_override, '\\mathrm{x}')
+end)
+
 test('macro.extract_env_macros pairs begin/end environment macros and sorts by open length', function()
   macro._reset()
   local defs = macro.parse_definitions([[

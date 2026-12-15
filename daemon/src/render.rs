@@ -140,8 +140,9 @@ impl Renderer {
             "#set page(width: auto, height: auto, margin: 3pt, fill: none)\n\
              #set text(fill: rgb(\"{fg}\"), size: 11pt)\n\
              #import \"{MITEX_MOD_VPATH}\": mitex-scope\n\
+             #let diff = sym.partial\n\
              {cursor_def}\n\
-             #let _scope = mitex-scope + (\"mathpeek-cursor\": mathpeek-cursor)\n\
+             #let _scope = mitex-scope + (\"mathpeek-cursor\": mathpeek-cursor, \"diff\": diff)\n\
              #let _expr = read(\"{LATEX_EXPR_VPATH}\")\n\
              #let _eq = eval(\"$\" + _expr + \"$\", scope: _scope)\n\
              #math.equation(block: {display_flag}, _eq)\n"
@@ -461,6 +462,26 @@ mod tests {
             assert_eq!(w % 10, 0);
             assert_eq!(h % 21, 0);
         }
+    }
+
+    #[test]
+    fn renders_latex_partial_operator() {
+        let mut renderer = Renderer::new();
+        let req = RenderRequest {
+            id: 61,
+            lang: Lang::Latex,
+            display: false,
+            source: r"\partial_{0} + \partial_{1}".to_string(),
+            preamble: None,
+            root: None,
+            style: default_style(),
+        };
+        let (png_b64, w, h) = renderer
+            .render(&req)
+            .expect("latex partial operator renders with the diff fallback");
+        let (ihdr_w, ihdr_h, _) = decode_png_dims(&png_b64);
+        assert_eq!((w, h), (ihdr_w, ihdr_h));
+        assert!(w > 0 && h > 0, "rendered image must have positive size");
     }
 
     #[test]

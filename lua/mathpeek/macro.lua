@@ -390,6 +390,24 @@ local function normalize_macro_name(name)
   return name
 end
 
+--- Built-in macro definitions. This is the lowest-priority layer: any
+--- user-configured, buffer, local-file, or texlab definition overrides it.
+local BUILTIN_MACROS = {
+  ['\\ensuremath'] = {
+    nargs = 1,
+    default = nil,
+    body = {
+      { type = 'param', index = 1 },
+    },
+  },
+}
+
+local function merge_builtins(target)
+  for name, def in pairs(BUILTIN_MACROS) do
+    target[name] = def
+  end
+end
+
 --- Parse user `config.macros` table into normalized macro definitions.
 function M.parse_config_macros(macros_tbl)
   local defs = {}
@@ -998,6 +1016,8 @@ function M.collect(bufnr, config)
     end
   end
 
+  merge_builtins(merged)
+
   if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     local ft = vim.bo[bufnr].filetype
     local buf_name = vim.api.nvim_buf_get_name(bufnr)
@@ -1318,9 +1338,20 @@ function M.expand(src, macros, opts)
   if type(src) ~= 'string' then
     return nil, { kind = 'convert', message = 'macro.expand: source must be a string' }
   end
-  if type(macros) ~= 'table' or next(macros) == nil then
+  if type(macros) ~= 'table' then
+    macros = {}
+  end
+  if next(macros) == nil and not src:find('\\ensuremath', 1, true) then
     return src, nil
   end
+  -- Built-in macros are the lowest-priority layer and are overridden by any
+  -- caller-supplied definition of the same name.
+  local merged_macros = {}
+  merge_builtins(merged_macros)
+  for k, v in pairs(macros) do
+    merged_macros[k] = v
+  end
+  macros = merged_macros
 
   opts = opts or {}
   local max_depth = tonumber(opts.max_depth) or M.MAX_DEPTH
