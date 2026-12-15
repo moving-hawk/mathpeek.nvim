@@ -285,6 +285,25 @@ fn unknown_command_name(msg: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+/// Extract the environment name from a MiTeX `unknown environment: \env` error.
+///
+/// Both the `\tikzpicture` form emitted by MiTeX and a bare `tikzpicture` form
+/// are accepted. Returns `None` when the message is not an unknown-environment
+/// error.
+fn unknown_environment_name(msg: &str) -> Option<&str> {
+    const MARKER: &str = "unknown environment: ";
+    let rest = msg.split_once(MARKER)?.1;
+    let rest = rest.strip_prefix('\\').unwrap_or(rest);
+    let end = rest
+        .char_indices()
+        .find(|&(_, ch)| ch.is_whitespace() || ch == '}' || ch == '\\')
+        .map_or(rest.len(), |(idx, _)| idx);
+    if end == 0 {
+        return None;
+    }
+    Some(&rest[..end])
+}
+
 /// Typst-side replacement for an unknown command: a conspicuous red upright
 /// literal rendering of the original control sequence.
 fn unknown_command_placeholder(name: &str) -> String {
@@ -327,11 +346,99 @@ fn replace_unknown_command(source: &str, name: &str) -> String {
     if changed { out } else { source.to_string() }
 }
 
+/// Whether the `\` at byte offset `idx` starts a real control sequence rather
+/// than being escaped by a preceding even-length backslash run.
+fn is_unescaped_backslash_at(input: &str, idx: usize) -> bool {
+    let preceding = input[..idx]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    preceding % 2 == 0
+}
+
+/// Find the first unescaped occurrence of `needle` at or after byte offset `from`.
+fn find_unescaped(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let mut pos = from;
+    while let Some(rel) = haystack[pos..].find(needle) {
+        let idx = pos + rel;
+        if is_unescaped_backslash_at(haystack, idx) {
+            return Some(idx);
+        }
+        pos = idx + needle.len();
+    }
+    None
+}
+
+/// Replace every complete unescaped `\begin{<env>}...\end{<env>}` block with a
+/// red upright placeholder `\textcolor{red}{\text{[<env>]}}`.
+///
+/// Same-name nesting is counted so an inner block does not terminate the outer
+/// one. Blocks without a matching closing `\end{<env>}` are left untouched, so
+/// incomplete syntax keeps surfacing the original error instead of silently
+/// swallowing the body.
+fn replace_unknown_environment(input: &str, env_name: &str) -> String {
+    let begin = format!("\\begin{{{env_name}}}");
+    let end = format!("\\end{{{env_name}}}");
+    let placeholder = format!("\\textcolor{{red}}{{\\text{{[{env_name}]}}}}");
+
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    let mut search_from = 0;
+    let mut changed = false;
+
+    while let Some(start) = find_unescaped(input, &begin, search_from) {
+        let mut depth = 1usize;
+        let mut cursor = start + begin.len();
+        let mut block_end = None;
+
+        loop {
+            let next_begin = find_unescaped(input, &begin, cursor);
+            let next_end = find_unescaped(input, &end, cursor);
+            match (next_begin, next_end) {
+                (Some(b), Some(e)) if b < e => {
+                    depth += 1;
+                    cursor = b + begin.len();
+                }
+                (_, Some(e)) => {
+                    depth -= 1;
+                    cursor = e + end.len();
+                    if depth == 0 {
+                        block_end = Some(cursor);
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        match block_end {
+            Some(end_idx) => {
+                out.push_str(&input[copied..start]);
+                out.push_str(&placeholder);
+                copied = end_idx;
+                search_from = end_idx;
+                changed = true;
+            }
+            // No closing environment: keep scanning after this `\begin` so an
+            // unclosed outer block cannot hide a well-formed inner block.
+            None => search_from = start + begin.len(),
+        }
+    }
+
+    if !changed {
+        return input.to_string();
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
 /// Convert macro-expanded LaTeX math content (without outer `$` delimiters)
 /// into Typst math syntax using mitex with `\mathpeekcursor` registered.
 ///
-/// Unknown commands are replaced by a red upright literal placeholder and the
-/// conversion is retried, up to `MAX_UNKNOWN_CMD_FALLBACKS` substitutions.
+/// Unknown commands and unknown environments are replaced by red upright
+/// placeholders and the conversion is retried, up to
+/// `MAX_UNKNOWN_CMD_FALLBACKS` substitutions shared between both kinds.
 pub fn convert_math(source: &str) -> Result<String, String> {
     let normalized = normalize_latex(source);
     let trimmed = normalized.trim();
@@ -346,13 +453,16 @@ pub fn convert_math(source: &str) -> Result<String, String> {
         match mitex::convert_math(&encoded, Some(MATHPEEK_SPEC.clone())) {
             Ok(converted) => return Ok(converted.replace(CURSOR_SENTINEL, CURSOR_TYPST)),
             Err(msg) => {
-                let Some(name) = unknown_command_name(&msg) else {
-                    return Err(msg);
-                };
                 if fallbacks >= MAX_UNKNOWN_CMD_FALLBACKS {
                     return Err(msg);
                 }
-                let replaced = replace_unknown_command(&current, name);
+                let replaced = if let Some(name) = unknown_command_name(&msg) {
+                    replace_unknown_command(&current, name)
+                } else if let Some(env) = unknown_environment_name(&msg) {
+                    replace_unknown_environment(&current, env)
+                } else {
+                    return Err(msg);
+                };
                 if replaced == current {
                     return Err(msg);
                 }
@@ -494,6 +604,100 @@ mod tests {
         assert!(
             res.is_err(),
             "expected convert error on malformed environment, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_environment_name_accepts_optional_leading_backslash() {
+        assert_eq!(
+            unknown_environment_name(r"unknown environment: \tikzpicture"),
+            Some("tikzpicture")
+        );
+        assert_eq!(
+            unknown_environment_name("unknown environment: tikzpicture"),
+            Some("tikzpicture")
+        );
+        assert_eq!(unknown_environment_name("unknown command: \\Tr"), None);
+        assert_eq!(unknown_environment_name("unknown environment: "), None);
+    }
+
+    #[test]
+    fn replaces_unknown_environment_block_with_red_placeholder() {
+        assert_eq!(
+            replace_unknown_environment(
+                r"\begin{tikzpicture}\draw (0,0) rectangle (1,1);\end{tikzpicture}",
+                "tikzpicture"
+            ),
+            r"\textcolor{red}{\text{[tikzpicture]}}"
+        );
+        assert_eq!(
+            replace_unknown_environment(r"a\begin{tikzpicture}x\end{tikzpicture}b", "tikzpicture"),
+            r"a\textcolor{red}{\text{[tikzpicture]}}b"
+        );
+
+        let out = convert_math(r"\begin{tikzpicture}\draw (0,0) rectangle (1,1);\end{tikzpicture}")
+            .expect("unknown environment falls back");
+        assert!(
+            out.contains("tikzpicture"),
+            "placeholder keeps env name: {out}"
+        );
+        assert!(
+            out.contains("colortext"),
+            "placeholder is wrapped in a color: {out}"
+        );
+    }
+
+    #[test]
+    fn unknown_environment_replacement_counts_same_name_nesting() {
+        assert_eq!(
+            replace_unknown_environment(r"a\begin{foo}1\begin{foo}2\end{foo}3\end{foo}b", "foo"),
+            r"a\textcolor{red}{\text{[foo]}}b"
+        );
+        // A different environment name must not close the outer block.
+        assert_eq!(
+            replace_unknown_environment(r"\begin{foo}1\begin{bar}2\end{bar}3\end{foo}", "foo"),
+            r"\textcolor{red}{\text{[foo]}}"
+        );
+    }
+
+    #[test]
+    fn unknown_environment_without_closing_end_is_left_untouched() {
+        assert_eq!(
+            replace_unknown_environment(r"\begin{tikzpicture}\draw (0,0);", "tikzpicture"),
+            r"\begin{tikzpicture}\draw (0,0);"
+        );
+        assert_eq!(
+            replace_unknown_environment(
+                r"a\begin{tikzpicture}b\begin{tikzpicture}c\end{tikzpicture}",
+                "tikzpicture"
+            ),
+            r"a\begin{tikzpicture}b\textcolor{red}{\text{[tikzpicture]}}"
+        );
+        // Escaped `\\begin` is a line break followed by literal text, not an environment.
+        assert_eq!(
+            replace_unknown_environment(r"a\\begin{tikzpicture}x\end{tikzpicture}", "tikzpicture"),
+            r"a\\begin{tikzpicture}x\end{tikzpicture}"
+        );
+        let res = convert_math(r"\begin{tikzpicture}\draw (0,0);");
+        assert!(
+            res.is_err(),
+            "unclosed environment must keep the original error, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn falls_back_for_mixed_unknown_command_and_environment() {
+        let out =
+            convert_math(r"\Tr + \begin{tikzpicture}\draw (0,0) rectangle (1,1);\end{tikzpicture}")
+                .expect("mixed unknown command and environment fall back");
+        assert!(out.contains("Tr"), "unknown command keeps its name: {out}");
+        assert!(
+            out.contains("tikzpicture"),
+            "unknown environment keeps its name: {out}"
+        );
+        assert!(
+            !out.contains("begin") && !out.contains("draw"),
+            "environment body must be replaced: {out}"
         );
     }
 }

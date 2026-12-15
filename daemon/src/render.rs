@@ -888,6 +888,36 @@ mod tests {
     }
 
     #[test]
+    fn renders_latex_with_unknown_environments_as_placeholders() {
+        let mut renderer = Renderer::new();
+        let req = RenderRequest {
+            id: 63,
+            lang: Lang::Latex,
+            display: true,
+            source:
+                r"(\lambda,\mu,\nu)=(\varnothing,\varnothing,\begin{tikzpicture}\draw (0,0) rectangle (1,1);\end{tikzpicture})"
+                    .to_string(),
+            preamble: None,
+            root: None,
+            style: default_style(),
+        };
+        let (png_b64, w, h) = renderer
+            .render(&req)
+            .expect("unknown LaTeX environment falls back and renders");
+        let (ihdr_w, ihdr_h, png_bytes) = decode_png_dims(&png_b64);
+        assert_eq!((w, h), (ihdr_w, ihdr_h));
+        assert!(w > 0 && h > 0, "rendered image must have positive size");
+        let pixmap = Pixmap::decode_png(&png_bytes).expect("output must be a valid PNG");
+        assert!(
+            pixmap
+                .pixels()
+                .iter()
+                .any(|p| p.alpha() > 0 && p.red() > p.green() && p.red() > p.blue()),
+            "unknown-environment placeholder must render in red"
+        );
+    }
+
+    #[test]
     fn invalid_syntax_returns_error() {
         let mut renderer = Renderer::new();
         let bad_latex = RenderRequest {
