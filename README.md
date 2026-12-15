@@ -13,7 +13,7 @@ Neovim 0.13+ 的浮窗数学预览插件：光标进入 Markdown / LaTeX / Typst
 - **常驻 daemon，无冷启动**：单次渲染目标 1–5 ms；hello 握手校验协议号，单请求超时、崩溃后惰性重启，60 s 内 3 次崩溃熔断停用。
 - **失败保帧**：编译错误、超时、崩溃都不清空上一帧有效图像（浮窗边框转为 `DiagnosticWarn` 并在 footer 显示错误），不会闪烁。
 - **实时光标标记**：在公式源码中注入唯一零宽占位 token，随宏实参透传；词法安全吸附避免注入改变语法结构。
-- **TeX 宏展开**：Token 级展开（支持 `\newcommand` / `\renewcommand` / `\providecommand`、简单 `\def`、`\DeclareMathOperator`），来源为缓冲区定义 → `macros` 配置 → `macro_files` → 可选 texlab。
+- **TeX 宏展开**：Token 级展开（支持 `\newcommand` / `\renewcommand` / `\providecommand` / `\DeclareRobustCommand`、简单 `\def`、`\DeclareMathOperator`），来源为缓冲区定义 → `macros` 配置 → `macro_files` → 可选 texlab → 本地自动发现（`.sty` 与 `\input` / `\include` / `\usepackage` 引用的 `.tex`/`.sty`，以及无 `\documentclass` 时同目录/父目录主 `.tex` 的前导）。自定义数学环境的 `\begin` / `\end` 宏对会自动识别并穿透为对应数学环境。
 - **Typst 前导**：自动收集公式之前的顶层 `#let` / `#import`，并判定项目 root 作只读解析根。
 - **超采样清晰度**：默认按 2× cell 像素光栅化再由终端缩放回显示 cell，字形边缘有真正的抗锯齿，而不是把 1× 位图放大。
 - **公式锚定定位**：浮窗默认贴公式块上方（不压正文），可选贴在公式下方、编辑器四角或光标跟随；任何模式都不会覆盖光标行。
@@ -62,7 +62,7 @@ vim.pack.add({
 require('mathpeek').setup({})
 ```
 
-`:MathpeekInstall` 是异步的：下载预编译二进制 → 校验 SHA-256 → 落到插件内 `bin/`；失败时回退 `cargo build --release --locked`。装完可用 `:checkhealth mathpeek` 确认。
+`:MathpeekInstall` 是异步的：下载预编译二进制 → 校验 SHA-256 → 落到插件内 `bin/mathpeek-daemon`；失败时回退 `cargo build --release --locked`，构建产物同样移至 `bin/mathpeek-daemon` 并自动清理 `daemon/target/`。装完可用 `:checkhealth mathpeek` 确认。
 
 ### 2. lazy.nvim
 
@@ -94,7 +94,7 @@ vim.opt.rtp:prepend(vim.fn.expand('~/src/mathpeek.nvim'))
 require('mathpeek').setup({})
 ```
 
-也可以先 `vim.opt.rtp:prepend(...)` 再执行 `:MathpeekInstall source`，由插件在 `daemon/` 内构建并把产物路径登记给 daemon 查找逻辑。
+也可以先 `vim.opt.rtp:prepend(...)` 再执行 `:MathpeekInstall source`（或 `--source`），由插件在 `daemon/` 内构建，编译后把二进制移至 `bin/mathpeek-daemon` 并自动清理 `daemon/target/`。
 
 **daemon 二进制查找顺序**：
 
@@ -159,9 +159,9 @@ require('mathpeek').setup({
 | `texlab` | `'auto'` | `'auto'` 时自动检测已附着的 texlab 客户端用于外部宏发现；`false` 完全禁用 |
 | `daemon.path` | `nil` | 显式指定 daemon 可执行文件；`nil` 时按上文查找顺序自动定位 |
 | `daemon.timeout_ms` | `2000` | 单请求超时（毫秒）；超时后杀进程并保留旧帧 |
-| `default_cell_px` | `{ 10, 20 }` | `vim.tty` 的 CSI 16 t 终端测量失败时回退的 cell 像素尺寸 |
+| `default_cell_px` | `{ 10, 20 }` | `vim.tty` 的 CSI 16 t 终端测量失败时的 cell 像素尺寸回退值；无连接 UI（headless）时直接回退到该值 |
 
-宏来源优先级：当前缓冲区定义 > `macros` > `macro_files` > texlab 补充。
+宏来源优先级：当前缓冲区定义 > `macros` > `macro_files` > texlab 补充 > 本地自动发现（`.sty`、`\input` / `\include` / `\usepackage`、主 `.tex` 前导）。自定义数学环境的 `\begin` / `\end` 宏对会自动穿透为对应数学环境。
 
 ### 浮窗定位
 
@@ -169,8 +169,8 @@ require('mathpeek').setup({
 
 | 取值 | 行为 |
 | :--- | :--- |
-| `'formula-above'`（默认） | 锚定在当前公式块起止行**上方** + 公式起始列；上方放不下则尝试公式块下方；仍放不下则回退为仅避让光标行（先上后下） |
-| `'formula-below'` | 优先公式块下方 → 公式块上方 → 回退光标行 |
+| `'formula-above'`（默认） | 锚定在当前公式块起止行**上方** + 公式起始列；上方放不下则尝试公式块下方；两侧都放不下时在公式块外侧更宽敞的一侧裁剪显示，仅当公式块占满整个屏幕高度时才回退为仅避让光标行（先上后下） |
+| `'formula-below'` | 优先公式块下方 → 公式块上方 → 在公式块外侧更宽敞的一侧裁剪 → 仅当公式块占满整个屏幕高度时回退光标行 |
 | `'top-right'` / `'bottom-right'` / `'top-left'` / `'bottom-left'` | 固定贴当前编辑器四角；若浮窗会覆盖光标行则自动上下翻转到对侧，仍不行则避让光标行 |
 | `'cursor-above'` / `'cursor-below'` | 保留光标跟随模式（优先上 / 下，空间不足翻转） |
 
@@ -195,7 +195,7 @@ require('mathpeek').setup({
 | `:MathpeekEnable` | 无 | 启用光标驱动自动预览 |
 | `:MathpeekDisable` | 无 | 停用自动预览并删除 autocmd augroup |
 | `:MathpeekToggle` | 无 | 切换自动预览开关 |
-| `:MathpeekInstall [source\|--source]` | `nargs = ?` | 安装 daemon：默认下载预编译二进制并校验 SHA-256；`source` / `--source` 强制本地 cargo 构建 |
+| `:MathpeekInstall [source\|--source]` | `nargs = ?` | 安装 daemon：默认下载预编译二进制并校验 SHA-256；`source` / `--source` 强制本地 cargo 构建，编译后二进制移至 `bin/mathpeek-daemon` 并自动清理 `daemon/target/` |
 
 公开 Lua API（`require('mathpeek')`）：
 
@@ -234,7 +234,7 @@ require('mathpeek').setup({
 | 完全没有浮窗 | `:checkhealth mathpeek` 看 `vim.ui.img is available`；只有 Kitty / Ghostty / WezTerm 可用，tmux / screen 默认不透传 |
 | 提示 `mathpeek-daemon binary not found` | 执行 `:MathpeekInstall`，或在 `daemon/` 内 `cargo build --release --locked` |
 | 提示协议不匹配（protocol mismatch） | 二进制与插件版本错配，重新 `:MathpeekInstall` 或重新构建 |
-| 公式编译失败但浮窗仍在 | 属预期行为（失败保帧），看浮窗 footer 的错误信息；冷门命令可用 `macros` 配置改写为已支持形式 |
+| 公式编译失败但浮窗仍在 | 属预期行为（失败保帧，状态变为 `Stale`），看浮窗 footer 的错误信息；真正的语法错误才会保帧，未知 LaTeX 命令会自动渲染为红色原文占位符（单公式最多 16 个） |
 | 首次渲染有延迟 | 首次请求需启动 daemon 并握手；之后为常驻进程 |
 | 预览跟着搬动但内容不刷新 | 滚动只重定位；内容变化才走 RPC，属预期优化 |
 

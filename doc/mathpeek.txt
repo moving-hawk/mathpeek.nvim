@@ -40,7 +40,8 @@ mitex 与 typst），不依赖 TeXLive、Node、ImageMagick 或 Typst CLI。
 插件自带 daemon 安装器：:MathpeekInstall 从 GitHub Releases 下载预编译二进制
 （linux / macOS 的 x86_64 与 aarch64），校验 SHA-256 后落到插件目录的 bin/。
 下载失败或平台无预编译产物时，回退到在 daemon/ 内执行
-cargo build --release --locked。可用 :checkhealth mathpeek 查看结果。
+cargo build --release --locked，构建后同样把产物移至 bin/mathpeek-daemon 并
+自动清理 daemon/target/。可用 :checkhealth mathpeek 查看结果。
 
 Neovim 0.13 原生 vim.pack（推荐）~
 
@@ -92,7 +93,8 @@ lazy.nvim ~
 <
 随后用 'vim.opt.rtp:prepend()' 把该目录加入 'runtimepath' 并调用
 'require("mathpeek").setup()'。也可执行 :MathpeekInstall source 让插件在
-daemon/ 内构建。
+daemon/ 内构建，编译后二进制移至 bin/mathpeek-daemon 并自动清理
+daemon/target/。
 
 daemon 二进制查找顺序 ~
 
@@ -161,8 +163,11 @@ daemon 二进制查找顺序 ~
 'position' (string, 默认 'formula-above')~
 	浮窗定位模式。任何模式下浮窗（含边框）都不会覆盖光标所在行。
 	'formula-above'  锚定公式块起止行上方 + 公式起始列；上方放不下则尝试公式
-	                 下方；仍放不下则回退为仅避让光标行（先上后下）。
-	'formula-below'  优先公式块下方 → 公式块上方 → 回退光标行。
+	                 下方；两侧都放不下时在公式块外侧更宽敞的一侧裁剪显示，
+	                 仅当公式块占满整个屏幕高度时才回退为仅避让光标行（先上
+	                 后下）。
+	'formula-below'  优先公式块下方 → 公式块上方 → 在公式块外侧更宽敞的一
+	                 侧裁剪 → 仅当公式块占满整个屏幕高度时回退光标行。
 	'top-right' / 'bottom-right' / 'top-left' / 'bottom-left'
 	                 固定贴编辑器四角；若会覆盖光标行则自动上下翻转到对侧，
 	                 仍不行则避让光标行。
@@ -191,14 +196,19 @@ daemon 二进制查找顺序 ~
 'macros' (table, 默认 {})~
 	额外 TeX 宏表。值为字符串时按 0 参数宏展开；也可用表形式
 	{ body = '...', nargs = 1, default = '...' }。宏来源优先级：当前缓冲区定
-	义 > 'macros' > 'macro_files' > texlab 补充。
+	义 > 'macros' > 'macro_files' > texlab 补充 > 本地自动发现。
 
 'macro_files' (string[], 默认 {})~
 	额外宏文件路径列表，按文件 mtime 缓存解析结果。
 
 'texlab' (string|boolean, 默认 'auto')~
 	'auto' 时自动探测已附着的 texlab LSP 客户端，用于定位外部宏文件与查询宏定
-	义；false 完全禁用。全部异步，永不阻塞渲染。
+	义；false 完全禁用。全部异步，永不阻塞渲染。本地自动发现优先级位于
+	texlab 之后，覆盖同目录/父目录的 .sty、\input / \include / \usepackage
+	引用的 .tex/.sty，以及缓冲区无 \documentclass 时的主 .tex 前导。支持
+	\DeclareRobustCommand；自定义数学环境的 \begin / \end 宏对会自动识别并穿
+	透为对应数学环境。支持的命令同 \newcommand / \renewcommand /
+	\providecommand / \def / \DeclareMathOperator。
 
 'daemon.path' (string|nil, 默认 nil)~
 	显式指定 daemon 可执行文件。nil 时按上文的查找顺序自动定位。
@@ -209,7 +219,7 @@ daemon 二进制查找顺序 ~
 
 'default_cell_px' (number[2], 默认 { 10, 20 })~
 	终端 cell 像素尺寸的兜底值。正常路径通过 vim.tty 的 CSI 16 t 查询获得，查询
-	失败或无响应时使用该值。
+	失败或无响应时使用该值；无连接 UI（headless）时直接回退到该值。
 
 >lua
     require('mathpeek').setup({
@@ -247,7 +257,8 @@ daemon 二进制查找顺序 ~
 
 :MathpeekInstall [source|--source]~
 	安装 daemon：默认下载预编译二进制并校验 SHA-256；source 或 --source 强制
-	本地 cargo 构建。
+	本地 cargo 构建，编译后二进制移至 bin/mathpeek-daemon 并自动清理
+	daemon/target/。
 
 公开 Lua API ~
 
@@ -313,8 +324,9 @@ protocol mismatch~
 	daemon 与插件版本错配；重新 :MathpeekInstall 或重新构建。
 
 公式编译失败但浮窗仍在~
-	属预期行为（失败保帧）。查看浮窗 footer 的错误信息；冷门命令可用 'macros'
-	配置改写成已支持形式。
+	属预期行为（失败保帧，状态变为 Stale）。查看浮窗 footer 的错误信息；真正
+	的语法错误才会保帧，未知 LaTeX 命令会自动渲染为红色原文占位符（单公式最
+	多 16 个）。
 
 首帧失败只显示文本错误浮窗~
 	说明该公式第一次就没有成功渲染；修正公式或补宏定义后再次移动光标。
@@ -325,15 +337,15 @@ protocol mismatch~
 - 不支持 tmux / screen 图形透传、Sixel / iTerm2 协议、GUI 前端。
 - 不做正文内 conceal / extmark 替换渲染，也不做整页或多公式同时预览。
 - 不支持 TeX 宏编程（如 \catcode、\expandafter、\if…）以及 TikZ /
-  pgfplots 等绘图包；mitex 对冷门命令覆盖有限，遇不支持语法返回 convert 错
-  误并保帧。
+  pgfplots 等绘图包；mitex 对冷门命令覆盖有限，未知命令会自动渲染为红色原
+  文占位符（单公式最多 16 个），真正的语法错误才返回 convert 错误并保帧。
 - Typst 只收集公式之前的顶层 #let / #import，不收集 #set / #show 规则，也不
   联网下载包（@preview 导入仅从本地包缓存只读解析）。
 - 光标标记通过注入零宽盒实现，在少数位置可能影响数学原子类别间距（例如行首
   '-b' 前插入光标盒会使 '-' 由一元变二元）。
 - 不提供 Windows 预编译产物；Windows 上仅尝试源码构建，不保证可用。
-- 在无连接终端的 headless 会话中，CSI 16 t 测量不会有响应，涉及渲染的自动化
-  测试会停在 cell 测量阶段；这类环境不是使用目标。
+- 在无连接终端的 headless 会话中，CSI 16 t 测量不会有响应，会自动回退到
+  'default_cell_px'；这类环境不是使用目标。
 - 'oversample' 只提升像素密度，不改变显示尺寸；终端若忽略 Kitty 图形的缩放
   能力，图像仍按给定 cell 区域显示，效果等价于 'oversample' = 1.0。
 

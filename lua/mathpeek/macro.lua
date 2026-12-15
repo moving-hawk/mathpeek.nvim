@@ -9,10 +9,16 @@ M.MAX_FILE_BYTES = 256 * 1024
 local MAX_INCLUDE_DEPTH = 3
 local MAX_LOCAL_STY_FILES = 10
 local MAX_MAIN_CANDIDATES = 5
+local LOCAL_DISCOVERY_TTL_MS = 2000
 
 local buf_cache = {} -- [bufnr] = { tick = number, macros = table }
 local file_cache = {} -- [path] = { mtime_sec = number, mtime_nsec = number, size = number, macros = table }
 local extra_cache = {} -- [bufnr] = table (injected asynchronously by texlab.lua in Phase 3)
+-- [bufnr] = { tick, name, dirs_key, expires_at, defs }
+-- Short-lived cache for the project-wide local discovery pass. Keyed by
+-- changedtick + buffer name + resolved search directories so CursorMoved can
+-- reuse the discovered table without re-reading the buffer or rescanning dirs.
+local local_discovery_cache = {}
 
 local function is_ascii_letter(b)
   return b ~= nil and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122))
@@ -826,7 +832,8 @@ local function discover_local_macros(bufnr)
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return defs
   end
-  local buf_path = normalize_path(vim.api.nvim_buf_get_name(bufnr))
+  local buf_name = vim.api.nvim_buf_get_name(bufnr)
+  local buf_path = normalize_path(buf_name)
   if not buf_path then
     return defs
   end
@@ -846,6 +853,20 @@ local function discover_local_macros(bufnr)
   local base_dirs = existing_dirs({ buf_dir, dir_of(buf_dir) })
   if #base_dirs == 0 then
     return defs
+  end
+
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local dirs_key = table.concat(base_dirs, '\0')
+  local now = vim.uv.now()
+  local cached = local_discovery_cache[bufnr]
+  if
+    cached
+    and cached.tick == tick
+    and cached.name == buf_name
+    and cached.dirs_key == dirs_key
+    and cached.expires_at > now
+  then
+    return cached.defs
   end
 
   local visited = {}
@@ -951,6 +972,13 @@ local function discover_local_macros(bufnr)
     visit_file(sty_files[i], 1)
   end
 
+  local_discovery_cache[bufnr] = {
+    tick = tick,
+    name = buf_name,
+    dirs_key = dirs_key,
+    expires_at = now + LOCAL_DISCOVERY_TTL_MS,
+    defs = defs,
+  }
   return defs
 end
 
@@ -994,6 +1022,7 @@ function M.clear_buffer(bufnr)
   if bufnr then
     buf_cache[bufnr] = nil
     extra_cache[bufnr] = nil
+    local_discovery_cache[bufnr] = nil
   end
 end
 
@@ -1461,6 +1490,7 @@ function M._reset()
   buf_cache = {}
   file_cache = {}
   extra_cache = {}
+  local_discovery_cache = {}
 end
 
 return M

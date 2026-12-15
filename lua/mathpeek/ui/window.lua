@@ -107,7 +107,12 @@ function M.border_offsets(border)
   end
   if type(border) == 'table' then
     local function edge(idx)
-      local item = border[idx]
+      local item = nil
+      if #border > 0 then
+        -- nvim_open_win() repeats short border tables; mirror that mapping so
+        -- 1/2/4/8-element tables (e.g. { ' ' }) get the same offsets.
+        item = border[((idx - 1) % #border) + 1]
+      end
       if type(item) == 'table' then
         item = item[1]
       end

@@ -540,6 +540,67 @@ test('macro auto-discovers same-dir .sty fallback without macro_files', function
   assert_true(ok, tostring(err))
 end)
 
+test('macro discovery cache reuses defs on the same changedtick and clear_buffer drops it', function()
+  macro._reset()
+  local tmp_dir = ROOT .. '/.tmp-test-macro-discovery-cache'
+  vim.fn.delete(tmp_dir, 'rf')
+  vim.fn.mkdir(tmp_dir, 'p')
+  local f = assert(io.open(tmp_dir .. '/local.sty', 'w'))
+  f:write('\\newcommand{\\FromSty}{\\mathbb{S}}\n')
+  f:close()
+  local main_f = assert(io.open(tmp_dir .. '/main.tex', 'w'))
+  main_f:write('\\documentclass{article}\n')
+  main_f:close()
+
+  local buf = make_buf('tex', {
+    '\\documentclass{article}',
+    '$\\FromSty$',
+  })
+  vim.api.nvim_buf_set_name(buf, tmp_dir .. '/main.tex')
+
+  local orig_scandir = vim.uv.fs_scandir
+  local scans = 0
+  vim.uv.fs_scandir = function(...)
+    scans = scans + 1
+    return orig_scandir(...)
+  end
+
+  local ok, err = pcall(function()
+    local collected1 = macro.collect(buf, {})
+    local out1, exp_err1 = macro.expand('\\FromSty', collected1)
+    assert_nil(exp_err1)
+    assert_eq(out1, '\\mathbb{S}', 'first discovery reads the .sty file')
+    local scans_after_first = scans
+    assert_true(scans_after_first > 0, 'first discovery scans directories')
+
+    -- Same changedtick + buffer name + dirs: the second collect must hit the
+    -- short-lived discovery cache without calling fs_scandir again.
+    local collected2 = macro.collect(buf, {})
+    local out2, exp_err2 = macro.expand('\\FromSty', collected2)
+    assert_nil(exp_err2)
+    assert_eq(out2, '\\mathbb{S}', 'cached discovery still expands the macro')
+    assert_eq(scans, scans_after_first, 'same changedtick reuses cached local discovery')
+
+    -- Editing the buffer bumps changedtick and must trigger a fresh scan.
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '\\documentclass{article}', '$\\FromSty$', 'edited' })
+    macro.collect(buf, {})
+    assert_true(scans > scans_after_first, 'changedtick invalidates the discovery cache')
+
+    -- clear_buffer must drop the discovery cache so the next collect rescans.
+    local scans_before_clear = scans
+    macro.clear_buffer(buf)
+    macro.collect(buf, {})
+    assert_true(scans > scans_before_clear, 'clear_buffer drops the discovery cache')
+  end)
+
+  vim.uv.fs_scandir = orig_scandir
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
+  vim.fn.delete(tmp_dir, 'rf')
+  assert_true(ok, tostring(err))
+end)
+
 test('macro preamble \\usepackage skips missing system packages and reads local .sty', function()
   macro._reset()
   local tmp_dir = ROOT .. '/.tmp-test-macro-usepackage'

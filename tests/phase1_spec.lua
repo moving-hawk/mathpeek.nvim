@@ -1472,6 +1472,42 @@ test("window.border_offsets treats border='' as no border and never shifts img c
   window.close()
 end)
 
+test('window.border_offsets cycles 1/2/4-element border tables like nvim_open_win', function()
+  for _, border in ipairs({ { ' ' }, { ' ', ' ' }, { ' ', ' ', ' ', ' ' } }) do
+    local offsets = window.border_offsets(border)
+    assert_eq(offsets.top, 1, 'top offset for #border=' .. #border)
+    assert_eq(offsets.right, 1, 'right offset for #border=' .. #border)
+    assert_eq(offsets.bottom, 1, 'bottom offset for #border=' .. #border)
+    assert_eq(offsets.left, 1, 'left offset for #border=' .. #border)
+  end
+
+  -- A 4-element table maps top/bottom to element 2 and right/left to element 4.
+  local mixed = window.border_offsets({ '', ' ', '', '' })
+  assert_eq(mixed.top, 1, 'top uses border[2]')
+  assert_eq(mixed.bottom, 1, 'bottom cycles back to border[2]')
+  assert_eq(mixed.right, 0, 'right uses border[4]')
+  assert_eq(mixed.left, 0, 'left cycles back to border[4]')
+
+  local layout = window.compute_layout({
+    width = 10,
+    height = 2,
+    border = { ' ' },
+    position = 'formula-above',
+    cursor_row = 8,
+    cursor_col = 5,
+    anchor_top = 8,
+    anchor_bottom = 8,
+    screen_lines = 24,
+    screen_cols = 80,
+  })
+  assert_true(layout ~= nil, 'layout produced for a 1-element border table')
+  assert_eq(layout.offsets.top, 1, 'layout top offset')
+  assert_eq(layout.offsets.bottom, 1, 'layout bottom offset')
+  assert_eq(layout.outer_height, layout.height + 2, 'layout reserves top and bottom border rows')
+  assert_eq(layout.img.row, layout.win_row + 2, '1-element border shifts img row by top offset')
+  assert_eq(layout.img.col, layout.win_col + 2, '1-element border shifts img col by left offset')
+end)
+
 test('window.compute_layout applies align=center/right within the editing window', function()
   local function make(align, overrides)
     return window.compute_layout(vim.tbl_extend('force', {
